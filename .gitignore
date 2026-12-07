@@ -1,8 +1,11 @@
-# 忽略所有文件夹，但保留 Source 目录及其内容；根目录下文件不被忽略。
+# 忽略所有文件夹，但保留 Source、Config 目录及其内容；根目录下文件不被忽略。
 */
 
 !/Source/
 !Source/**
+
+!/Config/
+!Config/**
 
 # JetBrains Rider/ReSharper 用户级设置文件
 *.DotSettings.user
