@@ -1,0 +1,73 @@
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Data/TreasureChestSaveGame.h"
+#include "Robot/Core/SaveGame/SaveGameSubsystem.h"
+#include "Robot/Modules/Items/Data/ItemData.h"
+#include "Subsystems/GameInstanceSubsystem.h"
+#include "TreasureChestSubsystem.generated.h"
+
+class ARobotPlayerState;
+class UItemConfigDataAsset;
+class UContainerConfigDataAsset;
+class UTreasureChestComponent;
+
+/**
+ * 
+ */
+UCLASS()
+class ROBOT_API UTreasureChestSubsystem : public USaveGameSubsystem
+{
+	GENERATED_BODY()
+
+public:
+	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
+	virtual void Deinitialize() override;
+	void RegisterChest(UTreasureChestComponent* TreasureChest);
+	void UnregisterChest(UTreasureChestComponent* TreasureChest);
+	void GetTreasureRandomItems(UTreasureChestComponent* TreasureChest, TArray<FItemData>& Items);
+	void SetChestData(const FTreasureChestData& TreasureChestData);
+	bool GetChestData(const FString& UniqueId, FTreasureChestData& OutData);
+	/** 删除动态尸体/容器的奖励存档；有进行中的事务时拒绝删除。 */
+	bool Server_RemoveChest(const FString& UniqueId);
+	bool Server_TakeItem(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker, int32 Slot, int64 Count);
+	bool Server_OpenChest(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker);
+	bool Server_PutItem(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker,
+		int32 InventorySlot, int32 StorageSlot, int64 Count);
+
+protected:
+	virtual FString GetSaveOwnerKey(const FUniqueNetIdRepl& UserId) const override;
+	virtual ERobotSaveScope GetSaveScope(const FUniqueNetIdRepl& UserId) const override;
+	virtual FString GetSlotName() const override;
+	virtual TSubclassOf<UBaseSaveGame> GetSaveGameClass() override;
+	virtual void Init(const FUniqueNetIdRepl& UserId) override;
+
+private:
+	void BindServer(FSubsystemCollectionBase& Collection);
+	UFUNCTION()
+	void OnServerStartGame(const FUniqueNetIdRepl& UserId);
+	UFUNCTION()
+	void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
+
+	void InitializeChest(UTreasureChestComponent* TreasureChest);
+	void InitializeRegisteredChests();
+	void FinishTransfer(UTreasureChestComponent* TreasureChest, const FTreasureChestTransferJournal& Journal);
+	void RecoverPendingTransfers();
+	void FinishOpen(UTreasureChestComponent* TreasureChest, const FTreasureChestOpenJournal& Journal);
+	void CancelOpen(const FTreasureChestOpenJournal& Journal);
+	void RecoverPendingOpens();
+	void SchedulePendingOpenRecovery();
+	void CompletePendingLoads(bool bSucceeded);
+	void GetRandomItems(FName Type, int32 MinItems, int32 MaxItems, int32 RareValue, TArray<FItemData>& Items);
+	UItemConfigDataAsset* GetItemConfigDataAsset();
+	UContainerConfigDataAsset* GetContainerConfigDataAsset();
+
+	TMap<FString, TWeakObjectPtr<UTreasureChestComponent>> RegisteredChests;
+	TMap<FString, FUniqueNetIdRepl> PendingLoadPlayers;
+	TSet<FString> CommittingChestIds;
+	FTimerHandle PendingOpenRecoveryTimer;
+	bool bWorldLoadInProgress = false;
+	bool bWorldSaveReady = false;
+	bool bWorldDirty = false;
+};

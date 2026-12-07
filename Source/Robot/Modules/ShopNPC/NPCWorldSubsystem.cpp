@@ -1,0 +1,189 @@
+#include "NPCWorldSubsystem.h"
+
+#include "NPCWorldStateComponent.h"
+#include "Robot/Core/Player/RobotPlayerIdentity.h"
+#include "Robot/Core/SaveGame/Tags/RobotSaveGameTags.h"
+#include "Robot/Modules/Login/ServerSubsystem.h"
+#include "Robot/Modules/World/WorldContextSubsystem.h"
+#include "Robot/Modules/ShopNPC/SaveGame/NPCWorldSaveGame.h"
+
+namespace
+{
+	const FName NPCWorldSaveParticipant(TEXT("NPCWorld"));
+}
+
+void UNPCWorldSubsystem::Initialize(FSubsystemCollectionBase& Collection)
+{
+	Super::Initialize(Collection);
+	BindServer(Collection);
+}
+
+void UNPCWorldSubsystem::Deinitialize()
+{
+	RegisteredNPCs.Empty();
+	PendingLoadPlayers.Empty();
+	bWorldLoadInProgress = false;
+	bWorldSaveReady = false;
+	bWorldDirty = false;
+	Super::Deinitialize();
+}
+
+FString UNPCWorldSubsystem::GetSaveOwnerKey(const FUniqueNetIdRepl& UserId) const
+{
+	if (UserId.IsValid()) return Super::GetSaveOwnerKey(UserId);
+	const UGameInstance* GameInstance = GetGameInstance();
+	const UWorldContextSubsystem* Session = GameInstance
+		? GameInstance->GetSubsystem<UWorldContextSubsystem>() : nullptr;
+	const FString WorldNamespace = Session ? Session->GetWorldSaveNamespace() : FString();
+	return WorldNamespace.IsEmpty() ? FString() : FString::Printf(TEXT("World_%s"), *WorldNamespace);
+}
+
+ERobotSaveScope UNPCWorldSubsystem::GetSaveScope(const FUniqueNetIdRepl& UserId) const
+{
+	return UserId.IsValid() ? ERobotSaveScope::Player : ERobotSaveScope::World;
+}
+
+FString UNPCWorldSubsystem::GetSlotName() const
+{
+	return RobotSaveGameTags::GetTagString(RobotSaveGameTags::SaveGame_Service_NPC);
+}
+
+TSubclassOf<UBaseSaveGame> UNPCWorldSubsystem::GetSaveGameClass()
+{
+	return UNPCWorldSaveGame::StaticClass();
+}
+
+void UNPCWorldSubsystem::RegisterNPC(UNPCWorldStateComponent* Component)
+{
+	if (!Component || !Component->GetOwner() || !Component->GetOwner()->HasAuthority()) return;
+	const FString& NPCId = Component->GetNPCInstanceId();
+	if (NPCId.IsEmpty())
+	{
+		UE_LOG(LogTemp, Error, TEXT("NPC 缺少稳定 NPCInstanceId，拒绝注册：Actor=%s"),
+			*GetNameSafe(Component->GetOwner()));
+		return;
+	}
+	if (const TWeakObjectPtr<UNPCWorldStateComponent>* Existing = RegisteredNPCs.Find(NPCId))
+	{
+		if (Existing->IsValid() && Existing->Get() != Component)
+		{
+			UE_LOG(LogTemp, Error, TEXT("NPCInstanceId 重复：%s"), *NPCId);
+			return;
+		}
+	}
+	RegisteredNPCs.Add(NPCId, Component);
+	if (bWorldSaveReady) InitializeNPC(Component);
+}
+
+void UNPCWorldSubsystem::UnregisterNPC(UNPCWorldStateComponent* Component)
+{
+	if (!Component) return;
+	const FString& NPCId = Component->GetNPCInstanceId();
+	if (const TWeakObjectPtr<UNPCWorldStateComponent>* Existing = RegisteredNPCs.Find(NPCId);
+		Existing && Existing->Get() == Component)
+	{
+		RegisteredNPCs.Remove(NPCId);
+	}
+}
+
+bool UNPCWorldSubsystem::SaveNPCState(UNPCWorldStateComponent* Component)
+{
+	UNPCWorldSaveGame* SaveGame = GetSaveGame<UNPCWorldSaveGame>(FUniqueNetIdRepl());
+	if (!bWorldSaveReady || !SaveGame || !Component || !Component->GetOwner()
+		|| Component->GetNPCInstanceId().IsEmpty())
+	{
+		return false;
+	}
+	FNPCWorldSaveData& Data = SaveGame->NPCStates.FindOrAdd(Component->GetNPCInstanceId());
+	Data.Transform = Component->GetOwner()->GetActorTransform();
+	Data.bActive = Component->IsNPCActive();
+	bWorldDirty = true;
+	ServerSaveGame(FUniqueNetIdRepl());
+	return true;
+}
+
+void UNPCWorldSubsystem::InitializeNPC(UNPCWorldStateComponent* Component)
+{
+	UNPCWorldSaveGame* SaveGame = GetSaveGame<UNPCWorldSaveGame>(FUniqueNetIdRepl());
+	if (!SaveGame || !Component || !Component->GetOwner()) return;
+	const FString& NPCId = Component->GetNPCInstanceId();
+	if (const FNPCWorldSaveData* Data = SaveGame->NPCStates.Find(NPCId))
+	{
+		Component->Server_ApplySavedState(Data->Transform, Data->bActive);
+		return;
+	}
+	FNPCWorldSaveData& NewData = SaveGame->NPCStates.Add(NPCId);
+	NewData.Transform = Component->GetOwner()->GetActorTransform();
+	NewData.bActive = Component->IsNPCActive();
+	bWorldDirty = true;
+}
+
+void UNPCWorldSubsystem::InitializeRegisteredNPCs()
+{
+	for (auto It = RegisteredNPCs.CreateIterator(); It; ++It)
+	{
+		if (UNPCWorldStateComponent* Component = It.Value().Get()) InitializeNPC(Component);
+		else It.RemoveCurrent();
+	}
+}
+
+void UNPCWorldSubsystem::BindServer(FSubsystemCollectionBase& Collection)
+{
+	UServerSubsystem* Server = Collection.InitializeDependency<UServerSubsystem>();
+	Server->RegisterSaveParticipant(NPCWorldSaveParticipant);
+	Server->OnServerStartGame.AddDynamic(this, &UNPCWorldSubsystem::OnServerStartGame);
+	Server->OnServerQuitGame.AddDynamic(this, &UNPCWorldSubsystem::OnServerQuitGame);
+}
+
+void UNPCWorldSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
+{
+	PendingLoadPlayers.Add(RobotPlayerIdentity::MakeKey(UserId), UserId);
+	if (bWorldSaveReady)
+	{
+		CompletePendingLoads(true);
+		return;
+	}
+	if (bWorldLoadInProgress) return;
+	bWorldLoadInProgress = true;
+	Server_LoadSaveGame(FUniqueNetIdRepl(), [this](const bool bSucceeded, UBaseSaveGame* LoadedSave)
+	{
+		bWorldLoadInProgress = false;
+		if (!bSucceeded || !Cast<UNPCWorldSaveGame>(LoadedSave)) InitSaveGame(FUniqueNetIdRepl());
+		bWorldSaveReady = GetSaveGame<UNPCWorldSaveGame>(FUniqueNetIdRepl()) != nullptr;
+		if (bWorldSaveReady) InitializeRegisteredNPCs();
+		CompletePendingLoads(bWorldSaveReady);
+	});
+}
+
+void UNPCWorldSubsystem::CompletePendingLoads(const bool bSucceeded)
+{
+	UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr;
+	const TMap<FString, FUniqueNetIdRepl> Players = MoveTemp(PendingLoadPlayers);
+	PendingLoadPlayers.Empty();
+	if (!Server) return;
+	for (const TPair<FString, FUniqueNetIdRepl>& Pair : Players)
+	{
+		Server->CompletePlayerLoad(Pair.Value, NPCWorldSaveParticipant, bSucceeded);
+	}
+}
+
+void UNPCWorldSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
+{
+	UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr;
+	if (!bWorldDirty)
+	{
+		if (Server) Server->CompletePlayerSave(UserId, NPCWorldSaveParticipant, true);
+		return;
+	}
+	ServerSaveGame(FUniqueNetIdRepl(), [this, UserId](const bool bSucceeded)
+	{
+		if (bSucceeded) bWorldDirty = false;
+		if (UServerSubsystem* CurrentServer = GetGameInstance()
+			? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+		{
+			CurrentServer->CompletePlayerSave(UserId, NPCWorldSaveParticipant, bSucceeded);
+		}
+	});
+}

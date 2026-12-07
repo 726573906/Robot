@@ -1,0 +1,116 @@
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Cfgs/BuildingConfig.h"
+#include "Data/BuildingState.h"
+#include "GameFramework/Actor.h"
+#include "BaseBuilding.generated.h"
+
+
+UCLASS()
+class ROBOT_API ABaseBuilding : public AActor
+{
+	GENERATED_BODY()
+
+public:
+	ABaseBuilding();
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+private:
+	UPROPERTY(Transient)
+	FBuildingConfig BuildingConfig;
+	UPROPERTY(Replicated)
+	FString UniqueId;
+	UPROPERTY(Replicated)
+	FString ParentUniqueId;
+	UPROPERTY(Replicated)
+	FString BuildingItemId;
+	UPROPERTY(Replicated)
+	int64 BuildStartTime = 0;
+	UPROPERTY(Replicated)
+	int64 BuildTime = 0;
+	UPROPERTY(Replicated)
+	double BuildElapsedAtSync = 0.0;
+	UPROPERTY(Replicated)
+	double BuildSyncServerWorldTime = 0.0;
+	UPROPERTY(ReplicatedUsing=OnRep_BuildingState)
+	EBuildingState BuildingState = EBuildingState::Building;
+	UPROPERTY(ReplicatedUsing=OnRep_CurrentHealth)
+	float MaxHealth = 1.0f;
+	UPROPERTY(ReplicatedUsing=OnRep_CurrentHealth)
+	float CurrentHealth = 1.0f;
+
+	UFUNCTION()
+	void OnRep_BuildingState();
+	UFUNCTION()
+	void OnRep_CurrentHealth();
+
+public:
+	virtual void Tick(float DeltaTime) override;
+	virtual float TakeDamage(float DamageAmount, const FDamageEvent& DamageEvent,
+		AController* EventInstigator, AActor* DamageCauser) override;
+	UFUNCTION(BlueprintNativeEvent, Category="Building|Damage")
+	float ModifyIncomingDamage(float RawDamage, AActor* DamageCauser) const;
+
+	virtual void SetData(const FBuildingConfig& InBuildingConfig, const FString& InUniqueId = FString(),
+		const FString& InParentUniqueId = FString(), EBuildingState InState = EBuildingState::Building,
+		int64 InBuildStartTime = 0, int64 InBuildTime = 0, float InMaxHealth = 1.0f,
+		float InCurrentHealth = 1.0f);
+	void SetBuildingState(EBuildingState InState);
+	void SetHealth(float InCurrentHealth, float InMaxHealth);
+
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnBuildingStateChanged, EBuildingState, NewState);
+	/** OnBuildingStateChanged 事件委托。 */
+	UPROPERTY(BlueprintAssignable, Category="Building")
+	FOnBuildingStateChanged OnBuildingStateChanged;
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnBuildingHealthChanged, float, NewHealth, float, NewMaxHealth);
+	/** OnBuildingHealthChanged 事件委托。 */
+	UPROPERTY(BlueprintAssignable, Category="Building")
+	FOnBuildingHealthChanged OnBuildingHealthChanged;
+
+	/** 查询或计算 GetUniqueId。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	FString GetUniqueId() const { return UniqueId; }
+	/** 查询或计算 GetParentUniqueId。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	FString GetParentUniqueId() const { return ParentUniqueId; }
+	/** 查询或计算 GetBuildingState。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	EBuildingState GetBuildingState() const { return BuildingState; }
+	/** 查询或计算 GetBuildStartTime。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	int64 GetBuildStartTime() const { return BuildStartTime; }
+	/** 查询或计算 GetBuildTime。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	int64 GetBuildTime() const { return BuildTime; }
+	/** 查询或计算 GetBuildElapsedTime。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	int64 GetBuildElapsedTime() const;
+	/** 查询或计算 GetBuildProgress。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	float GetBuildProgress() const;
+	/** 查询或计算 GetMaxHealth。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	float GetMaxHealth() const { return MaxHealth; }
+	/** 查询或计算 GetCurrentHealth。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	float GetCurrentHealth() const { return CurrentHealth; }
+	/** 建筑只有建造完成且仍有生命值时才允许进入箱子等交互流程。 */
+	UFUNCTION(BlueprintPure, Category="Building")
+	virtual bool CanInteractWithBuilding() const;
+	/** 拆除前的建筑子功能统一守卫；例如矿机仍有待领取产物时拒绝拆除。 */
+	virtual bool CanDismantleBuilding() const { return true; }
+	/** 服务器确认拆除后通知子类清理只属于该建筑实例的状态。 */
+	virtual void HandleServerDismantled() {}
+
+	/** 执行 ItemId。 */
+	UFUNCTION(BlueprintPure)
+	FString ItemId() const
+	{
+		return BuildingItemId;
+	};
+};

@@ -1,0 +1,46 @@
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "BuildingState.h"
+#include "UObject/Object.h"
+#include "BuildingData.generated.h"
+
+/**
+ * 
+ */
+USTRUCT(BlueprintType)
+struct FBuildingData
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FString UniqueId;
+	UPROPERTY()
+	FString ParentUniqueId;
+	UPROPERTY()
+	FString ItemId;
+	UPROPERTY()
+	/** 服务器玩家身份；旧世界存档可能保留平台身份键。 */
+	FString OwnerUserId;
+	/** 系统建筑配置 Key；非系统建筑为空。 */
+	UPROPERTY()
+	FString SystemBuildingKey;
+	UPROPERTY()
+	FTransform Transform = FTransform::Identity;
+	UPROPERTY()
+	int64 BuildStartTime = 0;
+	UPROPERTY()
+	int64 BuildTime = -1;
+	UPROPERTY()
+	int64 Duration = 0;
+	UPROPERTY()
+	EBuildingState State = EBuildingState::Building;
+	UPROPERTY()
+	float MaxHealth = -1.0f;
+	UPROPERTY()
+	float CurrentHealth = -1.0f;
+	/** 放置前建筑道具的实例值；用于保存矿机耐久等必须随拆除道具带走的状态。 */
+	UPROPERTY()
+	int32 ItemValue = -1;
+};

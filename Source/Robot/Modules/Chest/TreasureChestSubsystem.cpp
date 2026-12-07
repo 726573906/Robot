@@ -1,0 +1,969 @@
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "TreasureChestSubsystem.h"
+#include "Robot/Core/Player/RobotPlayerIdentity.h"
+
+#include "TreasureChestComponent.h"
+#include "Data/TreasureChestSaveGame.h"
+#include "Robot/Modules/Container/Data/ContainerConfigDataAsset.h"
+#include "Robot/Core/DataAsset/DataAssetSubsystem.h"
+#include "Robot/Core/Player/RobotPlayerState.h"
+#include "Robot/Core/SaveGame/SaveGameSubsystem.h"
+#include "Robot/Core/SaveGame/Tags/RobotSaveGameTags.h"
+#include "Robot/Modules/Items/InventoryComponent.h"
+#include "Robot/Modules/Items/InventorySubsystem.h"
+#include "Robot/Modules/Items/Data/ItemConfigDataAsset.h"
+#include "Robot/Modules/Login/ServerSubsystem.h"
+#include "Robot/Modules/World/WorldContextSubsystem.h"
+#include "TimerManager.h"
+
+namespace
+{
+	const FName TreasureChestSaveParticipant(TEXT("TreasureChest"));
+}
+
+FString UTreasureChestSubsystem::GetSaveOwnerKey(const FUniqueNetIdRepl& UserId) const
+{
+	if (UserId.IsValid())
+	{
+		return Super::GetSaveOwnerKey(UserId);
+	}
+	if (const UGameInstance* GameInstance = GetGameInstance())
+	{
+		if (const UWorldContextSubsystem* SessionSubsystem = GameInstance->GetSubsystem<UWorldContextSubsystem>())
+		{
+			const FString WorldNamespace = SessionSubsystem->GetWorldSaveNamespace();
+			return WorldNamespace.IsEmpty() ? FString() : FString::Printf(TEXT("World_%s"), *WorldNamespace);
+		}
+	}
+	return FString();
+}
+
+ERobotSaveScope UTreasureChestSubsystem::GetSaveScope(const FUniqueNetIdRepl& UserId) const
+{
+	return UserId.IsValid() ? ERobotSaveScope::Player : ERobotSaveScope::World;
+}
+
+void UTreasureChestSubsystem::Initialize(FSubsystemCollectionBase& Collection)
+{
+	Super::Initialize(Collection);
+	BindServer(Collection);
+}
+
+void UTreasureChestSubsystem::Deinitialize()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(PendingOpenRecoveryTimer);
+	}
+	RegisteredChests.Empty();
+	PendingLoadPlayers.Empty();
+	CommittingChestIds.Empty();
+	Super::Deinitialize();
+}
+
+void UTreasureChestSubsystem::RegisterChest(UTreasureChestComponent* TreasureChest)
+{
+	if (!IsValid(TreasureChest) || !TreasureChest->HasAuthority())
+	{
+		return;
+	}
+	const FString& ChestId = TreasureChest->GetTreasureChestId();
+	if (ChestId.IsEmpty())
+	{
+		UE_LOG(LogTemp, Error, TEXT("世界宝箱缺少 UniqueId，已拒绝注册。Actor=%s"), *GetNameSafe(TreasureChest->GetOwner()));
+		return;
+	}
+	if (const TWeakObjectPtr<UTreasureChestComponent>* Existing = RegisteredChests.Find(ChestId))
+	{
+		if (Existing->IsValid() && Existing->Get() != TreasureChest)
+		{
+			UE_LOG(LogTemp, Error, TEXT("检测到重复的世界宝箱 UniqueId=%s，后注册宝箱已禁用。Actor=%s"),
+				*ChestId, *GetNameSafe(TreasureChest->GetOwner()));
+			return;
+		}
+	}
+	RegisteredChests.Add(ChestId, TreasureChest);
+	if (bWorldSaveReady)
+	{
+		InitializeChest(TreasureChest);
+	}
+}
+
+void UTreasureChestSubsystem::UnregisterChest(UTreasureChestComponent* TreasureChest)
+{
+	if (!TreasureChest)
+	{
+		return;
+	}
+	const FString& ChestId = TreasureChest->GetTreasureChestId();
+	if (const TWeakObjectPtr<UTreasureChestComponent>* Existing = RegisteredChests.Find(ChestId))
+	{
+		if (Existing->Get() == TreasureChest)
+		{
+			RegisteredChests.Remove(ChestId);
+		}
+	}
+}
+
+void UTreasureChestSubsystem::BindServer(FSubsystemCollectionBase& Collection)
+{
+	UServerSubsystem* ServerSubsystem = Collection.InitializeDependency<UServerSubsystem>();
+	ServerSubsystem->RegisterSaveParticipant(TreasureChestSaveParticipant);
+	ServerSubsystem->OnServerStartGame.AddDynamic(this, &UTreasureChestSubsystem::OnServerStartGame);
+	ServerSubsystem->OnServerQuitGame.AddDynamic(this, &UTreasureChestSubsystem::OnServerQuitGame);
+}
+
+void UTreasureChestSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
+{
+	if (!UserId.IsValid())
+	{
+		return;
+	}
+	PendingLoadPlayers.Add(RobotPlayerIdentity::MakeKey(UserId), UserId);
+	if (bWorldSaveReady)
+	{
+		CompletePendingLoads(true);
+		return;
+	}
+	if (bWorldLoadInProgress)
+	{
+		return;
+	}
+	bWorldLoadInProgress = true;
+	const FUniqueNetIdRepl WorldSaveId;
+	Server_LoadSaveGame(WorldSaveId, [this, WorldSaveId](const bool bWasSuccessful, UBaseSaveGame* InSaveGame)
+	{
+		bWorldLoadInProgress = false;
+		if (!bWasSuccessful || !Cast<UTreasureChestSaveGame>(InSaveGame))
+		{
+			if (!GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+			{
+				InitSaveGame(WorldSaveId);
+			}
+		}
+		bWorldSaveReady = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId) != nullptr;
+		if (bWorldSaveReady)
+		{
+			Init(WorldSaveId);
+			RecoverPendingTransfers();
+			RecoverPendingOpens();
+		}
+		CompletePendingLoads(bWorldSaveReady);
+	});
+}
+
+void UTreasureChestSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
+{
+	const FUniqueNetIdRepl WorldSaveId;
+	const UTreasureChestSaveGame* CurrentWorldSave = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	if (!bWorldDirty && CommittingChestIds.IsEmpty()
+		&& (!CurrentWorldSave || (CurrentWorldSave->GetPendingTransfers().IsEmpty()
+			&& CurrentWorldSave->GetPendingOpens().IsEmpty())))
+	{
+		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+		{
+			ServerSubsystem->CompletePlayerSave(UserId, TreasureChestSaveParticipant, true);
+		}
+		return;
+	}
+	ServerSaveGame(WorldSaveId, [this, UserId](const bool bSucceeded)
+	{
+		if (bSucceeded)
+		{
+			bWorldDirty = false;
+		}
+		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+		{
+			ServerSubsystem->CompletePlayerSave(UserId, TreasureChestSaveParticipant, bSucceeded);
+		}
+	});
+}
+
+void UTreasureChestSubsystem::CompletePendingLoads(const bool bSucceeded)
+{
+	UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>();
+	const TMap<FString, FUniqueNetIdRepl> Players = PendingLoadPlayers;
+	PendingLoadPlayers.Empty();
+	if (!ServerSubsystem)
+	{
+		return;
+	}
+	for (const TPair<FString, FUniqueNetIdRepl>& Pair : Players)
+	{
+		ServerSubsystem->CompletePlayerLoad(Pair.Value, TreasureChestSaveParticipant, bSucceeded);
+	}
+}
+
+void UTreasureChestSubsystem::GetTreasureRandomItems(UTreasureChestComponent* TreasureChest, TArray<FItemData>& Items)
+{
+	if (TreasureChest && !TreasureChest->GetTreasureChestId().IsEmpty())
+	{
+		FContainerTemplateConfig Template;
+		if (UContainerConfigDataAsset* Config = GetContainerConfigDataAsset();
+			Config && Config->GetTemplate(TreasureChest->GetTreasureChestId(), Template))
+		{
+			GetRandomItems(Template.ItemType, Template.MinItems, Template.MaxItems,
+				Template.LootRareValue, Items);
+		}
+	}
+}
+
+void UTreasureChestSubsystem::SetChestData(const FTreasureChestData& TreasureChestData)
+{
+	const FUniqueNetIdRepl WorldSaveId;
+	if (bWorldSaveReady && !TreasureChestData.UniqueId.IsEmpty())
+	{
+		if (UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+		{
+			FTreasureChestTransferJournal PendingJournal;
+			if (!SaveGame->GetPendingTransfer(TreasureChestData.UniqueId, PendingJournal)
+				&& !CommittingChestIds.Contains(TreasureChestData.UniqueId))
+			{
+				SaveGame->SetChestData(TreasureChestData);
+				bWorldDirty = true;
+				ServerSaveGame(WorldSaveId);
+			}
+		}
+	}
+}
+
+bool UTreasureChestSubsystem::GetChestData(const FString& UniqueId, FTreasureChestData& OutData)
+{
+	const FUniqueNetIdRepl WorldSaveId;
+	if (const UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+	{
+		return SaveGame->GetChestData(UniqueId, OutData);
+	}
+	return false;
+}
+
+FString UTreasureChestSubsystem::GetSlotName() const
+{
+	return RobotSaveGameTags::GetTagString(RobotSaveGameTags::SaveGame_Service_TreasureChest);
+}
+
+TSubclassOf<UBaseSaveGame> UTreasureChestSubsystem::GetSaveGameClass()
+{
+	return UTreasureChestSaveGame::StaticClass();
+}
+
+void UTreasureChestSubsystem::Init(const FUniqueNetIdRepl& UserId)
+{
+	InitializeRegisteredChests();
+}
+
+void UTreasureChestSubsystem::InitializeRegisteredChests()
+{
+	const TMap<FString, TWeakObjectPtr<UTreasureChestComponent>> Chests = RegisteredChests;
+	for (const TPair<FString, TWeakObjectPtr<UTreasureChestComponent>>& Pair : Chests)
+	{
+		if (UTreasureChestComponent* TreasureChest = Pair.Value.Get())
+		{
+			InitializeChest(TreasureChest);
+		}
+		else
+		{
+			RegisteredChests.Remove(Pair.Key);
+		}
+	}
+}
+
+void UTreasureChestSubsystem::InitializeChest(UTreasureChestComponent* TreasureChest)
+{
+	if (!bWorldSaveReady || !IsValid(TreasureChest) || !TreasureChest->HasAuthority())
+	{
+		return;
+	}
+	const FString& ChestId = TreasureChest->GetTreasureChestId();
+	const FUniqueNetIdRepl WorldSaveId;
+	FTreasureChestData ChestData;
+	if (GetChestData(ChestId, ChestData))
+	{
+		TreasureChest->Server_Init(ChestData);
+		return;
+	}
+	if (TreasureChest->Server_ConsumeInitialData(ChestData))
+	{
+		ChestData.UniqueId = ChestId;
+		ChestData.bDepleted = ChestData.ItemDatas.IsEmpty();
+		if (UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+		{
+			SaveGame->SetChestData(ChestData);
+			TreasureChest->Server_Init(ChestData);
+			Server_SaveSaveGame(WorldSaveId, SaveGame, FRobotWriteSaveCallback());
+		}
+		return;
+	}
+
+	ChestData.UniqueId = ChestId;
+	ChestData.bDepleted = false;
+	GetTreasureRandomItems(TreasureChest, ChestData.ItemDatas);
+	if (UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+	{
+		SaveGame->SetChestData(ChestData);
+		TreasureChest->Server_Init(ChestData);
+		Server_SaveSaveGame(WorldSaveId, SaveGame, FRobotWriteSaveCallback());
+	}
+}
+
+bool UTreasureChestSubsystem::Server_RemoveChest(const FString& UniqueId)
+{
+	if (!GetWorld() || GetWorld()->GetNetMode() == NM_Client || !bWorldSaveReady || UniqueId.IsEmpty()
+		|| CommittingChestIds.Contains(UniqueId))
+	{
+		return false;
+	}
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	if (!SaveGame)
+	{
+		return false;
+	}
+	FTreasureChestTransferJournal Transfer;
+	FTreasureChestOpenJournal Open;
+	if (SaveGame->GetPendingTransfer(UniqueId, Transfer) || SaveGame->GetPendingOpen(UniqueId, Open))
+	{
+		return false;
+	}
+	RegisteredChests.Remove(UniqueId);
+	SaveGame->RemoveChestData(UniqueId);
+	bWorldDirty = true;
+	ServerSaveGame(WorldSaveId);
+	return true;
+}
+
+bool UTreasureChestSubsystem::Server_TakeItem(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker,
+	const int32 Slot, const int64 Count)
+{
+	if (!bWorldSaveReady || !IsValid(TreasureChest) || !IsValid(Picker) || !Picker->HasAuthority()
+		|| !TreasureChest->Server_IsInitialized() || !TreasureChest->Server_IsWithinAccessRange(Picker->GetPawn())
+		|| Slot < 0 || Count <= 0)
+	{
+		return false;
+	}
+	const FUniqueNetIdRepl PickerUserId = Picker->GetUniqueId();
+	const UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>();
+	UInventorySubsystem* InventorySubsystem = GetGameInstance()->GetSubsystem<UInventorySubsystem>();
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SourceSave = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	const FString ChestId = TreasureChest->GetTreasureChestId();
+	if (!PickerUserId.IsValid() || !ServerSubsystem || !ServerSubsystem->IsPlayerReady(PickerUserId)
+		|| !InventorySubsystem || !SourceSave || CommittingChestIds.Contains(ChestId))
+	{
+		return false;
+	}
+	FTreasureChestTransferJournal ExistingJournal;
+	if (SourceSave->GetPendingTransfer(ChestId, ExistingJournal))
+	{
+		return false;
+	}
+	FTreasureChestData SourceData;
+	if (!SourceSave->GetChestData(ChestId, SourceData) || !SourceData.bOpened || SourceData.bDepleted)
+	{
+		return false;
+	}
+	const FItemData* SourceItem = SourceData.ItemDatas.FindByPredicate([Slot](const FItemData& Item)
+	{
+		return Item.Slot == Slot;
+	});
+	if (!SourceItem || SourceItem->Count < Count || SourceItem->ItemId.IsEmpty())
+	{
+		return false;
+	}
+	UInventoryComponent* PickerInventory = Picker->GetComponentByClass<UInventoryComponent>();
+	int64 ValidatedCount = 0;
+	int32 TargetSlot = INDEX_NONE;
+	if (!PickerInventory || !PickerInventory->Server_CheckSlotForItem(SourceItem->ItemId, SourceItem->Value,
+		Count, ValidatedCount, TargetSlot)
+		|| ValidatedCount != Count || TargetSlot < 0)
+	{
+		return false;
+	}
+	SourceData.bOpened = true;
+	SourceSave->SetChestData(SourceData);
+	TreasureChest->Server_Init(SourceData);
+
+	FTreasureChestTransferJournal Journal;
+	Journal.TransferId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
+	Journal.ChestId = ChestId;
+	Journal.SourceSlot = Slot;
+	Journal.TargetSlot = TargetSlot;
+	Journal.ItemId = SourceItem->ItemId;
+	Journal.Count = Count;
+	Journal.Value = SourceItem->Value;
+	Journal.RecipientUserId = PickerUserId;
+	if (!SourceSave->BeginTransfer(Journal))
+	{
+		return false;
+	}
+
+	TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+	TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
+	Server_SaveSaveGame(WorldSaveId, SourceSave,
+		[WeakThis, WeakChest, WorldSaveId, Journal](const bool bJournalSaved)
+		{
+			UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem)
+			{
+				return;
+			}
+			UTreasureChestSaveGame* CurrentSource = Subsystem->GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+			if (!bJournalSaved || !CurrentSource)
+			{
+				if (CurrentSource)
+				{
+					CurrentSource->CancelPendingTransfer(Journal.ChestId, Journal.TransferId);
+				}
+				return;
+			}
+			UInventorySubsystem* Inventory = Subsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>();
+			if (!Inventory)
+			{
+				CurrentSource->CancelPendingTransfer(Journal.ChestId, Journal.TransferId);
+				Subsystem->Server_SaveSaveGame(WorldSaveId, CurrentSource, FRobotWriteSaveCallback());
+				return;
+			}
+			FItemData TransferItem;
+			TransferItem.Slot = Journal.TargetSlot;
+			TransferItem.ItemId = Journal.ItemId;
+			TransferItem.Count = Journal.Count;
+			TransferItem.Value = Journal.Value;
+			Inventory->ApplyStorageTransfer(Journal.RecipientUserId, Journal.TransferId, Journal.TargetSlot, TransferItem,
+				[WeakThis, WeakChest, WorldSaveId, Journal, TransferItem](const bool bInventorySaved)
+				{
+					UTreasureChestSubsystem* InnerSubsystem = WeakThis.Get();
+					if (!InnerSubsystem)
+					{
+						return;
+					}
+					if (bInventorySaved)
+					{
+						InnerSubsystem->FinishTransfer(WeakChest.Get(), Journal);
+						return;
+					}
+					bool bRecipientRolledBack = false;
+					if (UInventorySubsystem* CurrentInventory = InnerSubsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>())
+					{
+						bRecipientRolledBack = !CurrentInventory->HasAppliedStorageTransfer(
+							Journal.RecipientUserId, Journal.TransferId)
+							|| CurrentInventory->RollbackStorageTransfer(Journal.RecipientUserId, Journal.TransferId,
+								Journal.TargetSlot, TransferItem);
+					}
+					if (!bRecipientRolledBack)
+					{
+						UE_LOG(LogTemp, Error, TEXT("宝箱转移的接收者存档失败且无法回滚，保留事务等待恢复。TransferId=%s"),
+							*Journal.TransferId);
+						return;
+					}
+					if (UTreasureChestSaveGame* CurrentSource = InnerSubsystem->GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+					{
+						if (CurrentSource->CancelPendingTransfer(Journal.ChestId, Journal.TransferId))
+						{
+							InnerSubsystem->Server_SaveSaveGame(WorldSaveId, CurrentSource, FRobotWriteSaveCallback());
+						}
+					}
+				});
+		});
+	return true;
+}
+
+bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker)
+{
+	if (!bWorldSaveReady || !IsValid(TreasureChest) || !IsValid(Picker) || !Picker->HasAuthority()
+		|| !TreasureChest->Server_IsInitialized() || !TreasureChest->Server_IsWithinAccessRange(Picker->GetPawn()))
+	{
+		return false;
+	}
+	const FUniqueNetIdRepl PickerUserId = Picker->GetUniqueId();
+	const UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>();
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	if (!PickerUserId.IsValid() || !ServerSubsystem || !ServerSubsystem->IsPlayerReady(PickerUserId) || !SaveGame)
+	{
+		return false;
+	}
+	FTreasureChestData ChestData;
+	if (!SaveGame->GetChestData(TreasureChest->GetTreasureChestId(), ChestData))
+	{
+		return false;
+	}
+	if (ChestData.bOpened)
+	{
+		return true;
+	}
+	FTreasureChestOpenJournal ExistingOpen;
+	if (SaveGame->GetPendingOpen(ChestData.UniqueId, ExistingOpen)
+		|| CommittingChestIds.Contains(ChestData.UniqueId))
+	{
+		return false;
+	}
+	FText FailureReason;
+	if (!TreasureChest->Server_CheckOpenRequirements(Picker, FailureReason))
+	{
+		return false;
+	}
+	FTreasureChestOpenItemRequirement Requirement;
+	if (TreasureChest->Server_GetOpenItemRequirement(Picker, Requirement)
+		&& Requirement.bConsumeOnOpen)
+	{
+		UInventorySubsystem* InventorySubsystem = GetGameInstance()->GetSubsystem<UInventorySubsystem>();
+		UInventoryComponent* Inventory = Picker->GetComponentByClass<UInventoryComponent>();
+		if (!InventorySubsystem || !Inventory || Requirement.ItemId.IsEmpty() || Requirement.Count <= 0)
+		{
+			return false;
+		}
+		if (Inventory->Server_GetItemCount(Requirement.ItemId) < Requirement.Count)
+		{
+			return false;
+		}
+		FTreasureChestOpenJournal Journal;
+		Journal.TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
+		Journal.ChestId = ChestData.UniqueId;
+		Journal.UserId = PickerUserId;
+		Journal.ItemId = Requirement.ItemId;
+		Journal.Count = Requirement.Count;
+		if (!SaveGame->BeginOpen(Journal))
+		{
+			return false;
+		}
+		CommittingChestIds.Add(Journal.ChestId);
+		const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+		const TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
+		Server_SaveSaveGame(WorldSaveId, SaveGame,
+			[WeakThis, WeakChest, WorldSaveId, Journal](const bool bPrepared)
+			{
+				UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+				UTreasureChestSaveGame* CurrentSave = Subsystem
+					? Subsystem->GetSaveGame<UTreasureChestSaveGame>(WorldSaveId) : nullptr;
+				if (!Subsystem || !CurrentSave)
+				{
+					return;
+				}
+				if (!bPrepared)
+				{
+					CurrentSave->CancelPendingOpen(Journal.ChestId, Journal.TransactionId);
+					Subsystem->CommittingChestIds.Remove(Journal.ChestId);
+					return;
+				}
+				UInventorySubsystem* CurrentInventory = Subsystem->GetGameInstance()
+					->GetSubsystem<UInventorySubsystem>();
+				if (!CurrentInventory)
+				{
+					Subsystem->CancelOpen(Journal);
+					return;
+				}
+				FItemData KeyChange;
+				KeyChange.Slot = INDEX_NONE;
+				KeyChange.ItemId = Journal.ItemId;
+				KeyChange.Count = -Journal.Count;
+				TArray<FItemData> KeyChanges;
+				KeyChanges.Add(KeyChange);
+				CurrentInventory->ApplyInventoryBatchTransaction(Journal.UserId, Journal.TransactionId,
+					KeyChanges,
+					[WeakThis, WeakChest, Journal](const bool bInventorySaved)
+					{
+						if (UTreasureChestSubsystem* Inner = WeakThis.Get())
+						{
+							if (bInventorySaved) Inner->FinishOpen(WeakChest.Get(), Journal);
+							else Inner->CancelOpen(Journal);
+						}
+					});
+			});
+		return true;
+	}
+	const FTreasureChestData OriginalData = ChestData;
+	ChestData.bOpened = true;
+	SaveGame->SetChestData(ChestData);
+	TreasureChest->Server_Init(ChestData);
+	CommittingChestIds.Add(ChestData.UniqueId);
+	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+	const TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
+	Server_SaveSaveGame(WorldSaveId, SaveGame,
+		[WeakThis, WeakChest, WorldSaveId, OriginalData](const bool bSaved)
+		{
+			if (UTreasureChestSubsystem* Subsystem = WeakThis.Get())
+			{
+				Subsystem->CommittingChestIds.Remove(OriginalData.UniqueId);
+				if (!bSaved)
+				{
+					if (UTreasureChestSaveGame* CurrentSave =
+						Subsystem->GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+					{
+						CurrentSave->SetChestData(OriginalData);
+					}
+					if (UTreasureChestComponent* CurrentChest = WeakChest.Get())
+					{
+						CurrentChest->Server_Init(OriginalData);
+					}
+				}
+			}
+		});
+	return true;
+}
+
+bool UTreasureChestSubsystem::Server_PutItem(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker,
+	const int32 InventorySlot, const int32 StorageSlot, const int64 Count)
+{
+	if (!bWorldSaveReady || !IsValid(TreasureChest) || !IsValid(Picker) || !Picker->HasAuthority()
+		|| !TreasureChest->Server_IsInitialized() || !TreasureChest->Server_IsWithinAccessRange(Picker->GetPawn())
+		|| InventorySlot < 0 || StorageSlot < 0 || Count <= 0)
+	{
+		return false;
+	}
+	const FUniqueNetIdRepl PickerUserId = Picker->GetUniqueId();
+	const UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>();
+	UInventorySubsystem* InventorySubsystem = GetGameInstance()->GetSubsystem<UInventorySubsystem>();
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SourceSave = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	const FString ChestId = TreasureChest->GetTreasureChestId();
+	if (!PickerUserId.IsValid() || !ServerSubsystem || !ServerSubsystem->IsPlayerReady(PickerUserId)
+		|| !InventorySubsystem || !SourceSave || CommittingChestIds.Contains(ChestId))
+	{
+		return false;
+	}
+	FTreasureChestTransferJournal ExistingJournal;
+	if (SourceSave->GetPendingTransfer(ChestId, ExistingJournal))
+	{
+		return false;
+	}
+	FTreasureChestData SourceData;
+	if (!SourceSave->GetChestData(ChestId, SourceData) || !SourceData.bOpened)
+	{
+		return false;
+	}
+	UInventoryComponent* PickerInventory = Picker->GetComponentByClass<UInventoryComponent>();
+	if (!PickerInventory)
+	{
+		return false;
+	}
+	TArray<FItemData> PlayerItems;
+	PickerInventory->Server_GetItems(PlayerItems);
+	const FItemData* SourceItem = PlayerItems.FindByPredicate([InventorySlot](const FItemData& Item)
+	{
+		return Item.Slot == InventorySlot;
+	});
+	if (!SourceItem || SourceItem->ItemId.IsEmpty() || SourceItem->Count < Count)
+	{
+		return false;
+	}
+	int64 ValidatedCount = 0;
+	int32 ValidatedSlot = INDEX_NONE;
+	if (!TreasureChest->Server_CheckSlotForItem(SourceItem->ItemId, SourceItem->Value, Count,
+		ValidatedCount, ValidatedSlot, StorageSlot)
+		|| ValidatedCount != Count || ValidatedSlot != StorageSlot)
+	{
+		return false;
+	}
+
+	FTreasureChestTransferJournal Journal;
+	Journal.TransferId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
+	Journal.ChestId = ChestId;
+	Journal.SourceSlot = InventorySlot;
+	Journal.TargetSlot = StorageSlot;
+	Journal.ItemId = SourceItem->ItemId;
+	Journal.Count = Count;
+	Journal.Value = SourceItem->Value;
+	Journal.RecipientUserId = PickerUserId;
+	Journal.bDeposit = true;
+	if (!SourceSave->BeginTransfer(Journal))
+	{
+		return false;
+	}
+
+	TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+	TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
+	Server_SaveSaveGame(WorldSaveId, SourceSave,
+		[WeakThis, WeakChest, WorldSaveId, Journal](const bool bJournalSaved)
+		{
+			UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem)
+			{
+				return;
+			}
+			UTreasureChestSaveGame* CurrentSource = Subsystem->GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+			if (!bJournalSaved || !CurrentSource)
+			{
+				if (CurrentSource)
+				{
+					CurrentSource->CancelPendingTransfer(Journal.ChestId, Journal.TransferId);
+				}
+				return;
+			}
+			UInventorySubsystem* Inventory = Subsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>();
+			if (!Inventory)
+			{
+				CurrentSource->CancelPendingTransfer(Journal.ChestId, Journal.TransferId);
+				Subsystem->Server_SaveSaveGame(WorldSaveId, CurrentSource, FRobotWriteSaveCallback());
+				return;
+			}
+			Inventory->ApplyInventoryTransaction(Journal.RecipientUserId, Journal.TransferId, Journal.SourceSlot,
+				Journal.ItemId, -Journal.Count, Journal.Value,
+				[WeakThis, WeakChest, WorldSaveId, Journal](const bool bInventorySaved)
+				{
+					UTreasureChestSubsystem* InnerSubsystem = WeakThis.Get();
+					if (!InnerSubsystem)
+					{
+						return;
+					}
+					if (bInventorySaved)
+					{
+						InnerSubsystem->FinishTransfer(WeakChest.Get(), Journal);
+						return;
+					}
+					if (UTreasureChestSaveGame* CurrentSourceSave = InnerSubsystem->GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+					{
+						if (CurrentSourceSave->CancelPendingTransfer(Journal.ChestId, Journal.TransferId))
+						{
+							InnerSubsystem->Server_SaveSaveGame(WorldSaveId, CurrentSourceSave, FRobotWriteSaveCallback());
+						}
+					}
+				}, true);
+		});
+	return true;
+}
+
+void UTreasureChestSubsystem::FinishTransfer(UTreasureChestComponent* TreasureChest,
+	const FTreasureChestTransferJournal& Journal)
+{
+	if (CommittingChestIds.Contains(Journal.ChestId))
+	{
+		return;
+	}
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SourceSave = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	FTreasureChestData OriginalData;
+	FTreasureChestData UpdatedData;
+	if (!SourceSave || !SourceSave->GetChestData(Journal.ChestId, OriginalData)
+		|| !SourceSave->CommitPendingTransfer(Journal.ChestId, Journal.TransferId, UpdatedData))
+	{
+		return;
+	}
+	CommittingChestIds.Add(Journal.ChestId);
+	TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+	TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
+	Server_SaveSaveGame(WorldSaveId, SourceSave,
+		[WeakThis, WeakChest, OriginalData, UpdatedData, Journal](const bool bSourceSaved)
+		{
+			UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem)
+			{
+				return;
+			}
+			Subsystem->CommittingChestIds.Remove(Journal.ChestId);
+			if (!bSourceSaved)
+			{
+				const FUniqueNetIdRepl SharedWorldSaveId;
+				if (UTreasureChestSaveGame* CurrentSource = Subsystem->GetSaveGame<UTreasureChestSaveGame>(SharedWorldSaveId))
+				{
+					CurrentSource->RestoreFailedCommit(OriginalData, Journal);
+				}
+				return;
+			}
+
+			UTreasureChestComponent* CurrentChest = WeakChest.Get();
+			if (!CurrentChest)
+			{
+				CurrentChest = Subsystem->RegisteredChests.FindRef(Journal.ChestId).Get();
+			}
+			if (IsValid(CurrentChest))
+			{
+				CurrentChest->Server_Init(UpdatedData);
+			}
+			if (UInventorySubsystem* Inventory = Subsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>())
+			{
+				Inventory->FinalizeStorageTransfer(Journal.RecipientUserId, Journal.TransferId);
+			}
+		});
+}
+
+void UTreasureChestSubsystem::FinishOpen(UTreasureChestComponent* TreasureChest,
+	const FTreasureChestOpenJournal& Journal)
+{
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	FTreasureChestOpenJournal CurrentJournal;
+	FTreasureChestData OriginalData;
+	FTreasureChestData UpdatedData;
+	if (!SaveGame || !SaveGame->GetPendingOpen(Journal.ChestId, CurrentJournal)
+		|| CurrentJournal.TransactionId != Journal.TransactionId
+		|| !SaveGame->GetChestData(Journal.ChestId, OriginalData)
+		|| !SaveGame->CommitPendingOpen(Journal.ChestId, Journal.TransactionId, UpdatedData))
+	{
+		CommittingChestIds.Remove(Journal.ChestId);
+		return;
+	}
+	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+	const TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
+	Server_SaveSaveGame(WorldSaveId, SaveGame,
+		[WeakThis, WeakChest, WorldSaveId, Journal, OriginalData, UpdatedData](const bool bSaved)
+		{
+			UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem) return;
+			UTreasureChestSaveGame* CurrentSave =
+				Subsystem->GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+			if (!bSaved)
+			{
+				if (CurrentSave) CurrentSave->RestoreFailedOpenCommit(OriginalData, Journal);
+				Subsystem->CommittingChestIds.Remove(Journal.ChestId);
+				Subsystem->SchedulePendingOpenRecovery();
+				return;
+			}
+			UTreasureChestComponent* CurrentChest = WeakChest.Get();
+			if (!CurrentChest)
+			{
+				CurrentChest = Subsystem->RegisteredChests.FindRef(Journal.ChestId).Get();
+			}
+			if (CurrentChest) CurrentChest->Server_Init(UpdatedData);
+			Subsystem->CommittingChestIds.Remove(Journal.ChestId);
+			if (UInventorySubsystem* Inventory = Subsystem->GetGameInstance()
+				->GetSubsystem<UInventorySubsystem>())
+			{
+				Inventory->FinalizeInventoryTransaction(Journal.UserId, Journal.TransactionId);
+			}
+		});
+}
+
+void UTreasureChestSubsystem::CancelOpen(const FTreasureChestOpenJournal& Journal)
+{
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	FTreasureChestData OriginalData;
+	if (!SaveGame || !SaveGame->GetChestData(Journal.ChestId, OriginalData)
+		|| !SaveGame->CancelPendingOpen(Journal.ChestId, Journal.TransactionId))
+	{
+		CommittingChestIds.Remove(Journal.ChestId);
+		return;
+	}
+	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+	Server_SaveSaveGame(WorldSaveId, SaveGame,
+		[WeakThis, Journal, OriginalData](const bool bSaved)
+		{
+			if (UTreasureChestSubsystem* Subsystem = WeakThis.Get())
+			{
+				if (!bSaved)
+				{
+					if (UTreasureChestSaveGame* CurrentSave =
+						Subsystem->GetSaveGame<UTreasureChestSaveGame>(FUniqueNetIdRepl()))
+					{
+						CurrentSave->RestoreFailedOpenCommit(OriginalData, Journal);
+					}
+					Subsystem->SchedulePendingOpenRecovery();
+				}
+				Subsystem->CommittingChestIds.Remove(Journal.ChestId);
+			}
+		});
+}
+
+void UTreasureChestSubsystem::RecoverPendingOpens()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(PendingOpenRecoveryTimer);
+	}
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	UInventorySubsystem* Inventory = GetGameInstance()->GetSubsystem<UInventorySubsystem>();
+	if (!SaveGame || !Inventory) return;
+	for (const FTreasureChestOpenJournal& Journal : SaveGame->GetPendingOpens())
+	{
+		if (!Journal.IsValid() || CommittingChestIds.Contains(Journal.ChestId)) continue;
+		CommittingChestIds.Add(Journal.ChestId);
+		const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+		Inventory->Server_LoadSaveGame(Journal.UserId,
+			[WeakThis, Journal](const bool bLoaded, UBaseSaveGame*)
+			{
+				UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+				if (!Subsystem) return;
+				if (!bLoaded)
+				{
+					Subsystem->CommittingChestIds.Remove(Journal.ChestId);
+					Subsystem->SchedulePendingOpenRecovery();
+					return;
+				}
+				UInventorySubsystem* CurrentInventory = Subsystem->GetGameInstance()
+					->GetSubsystem<UInventorySubsystem>();
+				if (CurrentInventory
+					&& CurrentInventory->HasAppliedInventoryTransaction(
+						Journal.UserId, Journal.TransactionId))
+				{
+					Subsystem->FinishOpen(
+						Subsystem->RegisteredChests.FindRef(Journal.ChestId).Get(), Journal);
+				}
+				else
+				{
+					Subsystem->CancelOpen(Journal);
+				}
+			});
+	}
+}
+
+void UTreasureChestSubsystem::SchedulePendingOpenRecovery()
+{
+	UWorld* World = GetWorld();
+	if (!World || World->GetTimerManager().IsTimerActive(PendingOpenRecoveryTimer))
+	{
+		return;
+	}
+	World->GetTimerManager().SetTimer(PendingOpenRecoveryTimer, this,
+		&UTreasureChestSubsystem::RecoverPendingOpens, 1.0f, false);
+}
+
+void UTreasureChestSubsystem::RecoverPendingTransfers()
+{
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SourceSave = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	UInventorySubsystem* Inventory = GetGameInstance()->GetSubsystem<UInventorySubsystem>();
+	if (!SourceSave || !Inventory)
+	{
+		return;
+	}
+	const TArray<FTreasureChestTransferJournal> Journals = SourceSave->GetPendingTransfers();
+	for (const FTreasureChestTransferJournal& Journal : Journals)
+	{
+		if (!Journal.IsValid())
+		{
+			continue;
+		}
+		TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+		Inventory->Server_LoadSaveGame(Journal.RecipientUserId,
+			[WeakThis, WorldSaveId, Journal](const bool bLoaded, UBaseSaveGame*)
+			{
+				UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+				if (!Subsystem)
+				{
+					return;
+				}
+				UTreasureChestSaveGame* CurrentSource = Subsystem->GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+				FTreasureChestTransferJournal CurrentJournal;
+				if (!CurrentSource || !CurrentSource->GetPendingTransfer(Journal.ChestId, CurrentJournal)
+					|| CurrentJournal.TransferId != Journal.TransferId)
+				{
+					return;
+				}
+				UInventorySubsystem* CurrentInventory = Subsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>();
+				if (bLoaded && CurrentInventory
+					&& CurrentInventory->HasAppliedStorageTransfer(Journal.RecipientUserId, Journal.TransferId))
+				{
+					Subsystem->FinishTransfer(Subsystem->RegisteredChests.FindRef(Journal.ChestId).Get(), Journal);
+					return;
+				}
+				if (CurrentSource->CancelPendingTransfer(Journal.ChestId, Journal.TransferId))
+				{
+					Subsystem->Server_SaveSaveGame(WorldSaveId, CurrentSource, FRobotWriteSaveCallback());
+				}
+			});
+	}
+}
+
+void UTreasureChestSubsystem::GetRandomItems(FName Type, int32 MinItems, int32 MaxItems, int32 RareValue, TArray<FItemData>& Items)
+{
+	if (UItemConfigDataAsset* ItemDataAsset = GetItemConfigDataAsset())
+	{
+		ItemDataAsset->GetRandomItemsByType(Type, MinItems, MaxItems, RareValue, Items);
+	}
+}
+
+CONFIG_DATA_ASSET(UTreasureChestSubsystem, ItemConfigDataAsset, UItemConfigDataAsset::GetItemConfigDataAssetName())
+CONFIG_DATA_ASSET(UTreasureChestSubsystem, ContainerConfigDataAsset, UContainerConfigDataAsset::GetContainerConfigDataAssetName())
