@@ -43,11 +43,16 @@ private:
 	float MaxHealth = 1.0f;
 	UPROPERTY(ReplicatedUsing=OnRep_CurrentHealth)
 	float CurrentHealth = 1.0f;
+	UPROPERTY(Transient)
+	EBuildingHealthState BuildingHealthState = EBuildingHealthState::Normal;
+	bool bBuildingHealthStateInitialized = false;
 
 	UFUNCTION()
 	void OnRep_BuildingState();
 	UFUNCTION()
 	void OnRep_CurrentHealth();
+	EBuildingHealthState CalculateBuildingHealthState() const;
+	void RefreshBuildingHealthState(bool bForceUpdate = false);
 
 public:
 	virtual void Tick(float DeltaTime) override;
@@ -55,6 +60,9 @@ public:
 		AController* EventInstigator, AActor* DamageCauser) override;
 	UFUNCTION(BlueprintNativeEvent, Category="Building|Damage")
 	float ModifyIncomingDamage(float RawDamage, AActor* DamageCauser) const;
+	/** 蓝图可重写的建筑耐久表现刷新接口。 */
+	UFUNCTION(BlueprintNativeEvent, Category="Building|Presentation")
+	void BP_OnBuildingHealthStateChanged(EBuildingHealthState NewState);
 
 	virtual void SetData(const FBuildingConfig& InBuildingConfig, const FString& InUniqueId = FString(),
 		const FString& InParentUniqueId = FString(), EBuildingState InState = EBuildingState::Building,
@@ -71,6 +79,10 @@ public:
 	/** OnBuildingHealthChanged 事件委托。 */
 	UPROPERTY(BlueprintAssignable, Category="Building")
 	FOnBuildingHealthChanged OnBuildingHealthChanged;
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnBuildingHealthStateChanged, EBuildingHealthState, NewState);
+	/** 建筑耐久表现状态变化事件。 */
+	UPROPERTY(BlueprintAssignable, Category="Building|Presentation")
+	FOnBuildingHealthStateChanged OnBuildingHealthStateChanged;
 
 	/** 查询或计算 GetUniqueId。 */
 	UFUNCTION(BlueprintPure, Category="Building")
@@ -99,6 +111,9 @@ public:
 	/** 查询或计算 GetCurrentHealth。 */
 	UFUNCTION(BlueprintPure, Category="Building")
 	float GetCurrentHealth() const { return CurrentHealth; }
+	/** 查询建筑当前耐久表现状态。 */
+	UFUNCTION(BlueprintPure, Category="Building|Presentation")
+	EBuildingHealthState GetBuildingHealthState() const { return BuildingHealthState; }
 	/** 建筑只有建造完成且仍有生命值时才允许进入箱子等交互流程。 */
 	UFUNCTION(BlueprintPure, Category="Building")
 	virtual bool CanInteractWithBuilding() const;

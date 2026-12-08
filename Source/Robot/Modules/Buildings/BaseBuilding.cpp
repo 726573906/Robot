@@ -23,6 +23,7 @@ ABaseBuilding::ABaseBuilding()
 void ABaseBuilding::BeginPlay()
 {
 	Super::BeginPlay();
+	RefreshBuildingHealthState();
 }
 
 // Called every frame
@@ -93,6 +94,7 @@ void ABaseBuilding::SetHealth(const float InCurrentHealth, const float InMaxHeal
 	const float OldMaxHealth = MaxHealth;
 	MaxHealth = FMath::Max(1.0f, InMaxHealth);
 	CurrentHealth = FMath::Clamp(InCurrentHealth, 0.0f, MaxHealth);
+	RefreshBuildingHealthState();
 	if (!FMath::IsNearlyEqual(OldHealth, CurrentHealth) || !FMath::IsNearlyEqual(OldMaxHealth, MaxHealth))
 	{
 		OnBuildingHealthChanged.Broadcast(CurrentHealth, MaxHealth);
@@ -105,7 +107,35 @@ void ABaseBuilding::SetHealth(const float InCurrentHealth, const float InMaxHeal
 
 void ABaseBuilding::OnRep_CurrentHealth()
 {
+	RefreshBuildingHealthState();
 	OnBuildingHealthChanged.Broadcast(CurrentHealth, MaxHealth);
+}
+
+EBuildingHealthState ABaseBuilding::CalculateBuildingHealthState() const
+{
+	if (CurrentHealth <= 0.0f)
+	{
+		return EBuildingHealthState::Damaged;
+	}
+	if (CurrentHealth < MaxHealth)
+	{
+		return EBuildingHealthState::Broken;
+	}
+	return EBuildingHealthState::Normal;
+}
+
+void ABaseBuilding::RefreshBuildingHealthState(const bool bForceUpdate)
+{
+	const EBuildingHealthState NewState = CalculateBuildingHealthState();
+	if (!bForceUpdate && bBuildingHealthStateInitialized && BuildingHealthState == NewState)
+	{
+		return;
+	}
+
+	BuildingHealthState = NewState;
+	bBuildingHealthStateInitialized = true;
+	OnBuildingHealthStateChanged.Broadcast(BuildingHealthState);
+	BP_OnBuildingHealthStateChanged(BuildingHealthState);
 }
 
 float ABaseBuilding::TakeDamage(const float DamageAmount, const FDamageEvent& DamageEvent,
@@ -140,6 +170,10 @@ float ABaseBuilding::TakeDamage(const float DamageAmount, const FDamageEvent& Da
 float ABaseBuilding::ModifyIncomingDamage_Implementation(const float RawDamage, AActor* DamageCauser) const
 {
 	return RawDamage;
+}
+
+void ABaseBuilding::BP_OnBuildingHealthStateChanged_Implementation(const EBuildingHealthState NewState)
+{
 }
 
 void ABaseBuilding::SetBuildingState(const EBuildingState InState)
