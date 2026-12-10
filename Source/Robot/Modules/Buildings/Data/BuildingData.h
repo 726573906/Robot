@@ -3,6 +3,7 @@
 
 #include "CoreMinimal.h"
 #include "BuildingState.h"
+#include "BuildingRepairData.h"
 #include "UObject/Object.h"
 #include "BuildingData.generated.h"
 
@@ -40,6 +41,9 @@ struct FBuildingData
 	float MaxHealth = -1.0f;
 	UPROPERTY()
 	float CurrentHealth = -1.0f;
+	/** 建筑维修中的已提交道具和完成时间。 */
+	UPROPERTY()
+	FBuildingRepairData RepairData;
 	/** 放置前建筑道具的实例值；用于保存矿机耐久等必须随拆除道具带走的状态。 */
 	UPROPERTY()
 	int32 ItemValue = -1;

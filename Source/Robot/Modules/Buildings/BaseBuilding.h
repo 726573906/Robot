@@ -3,6 +3,7 @@
 
 #include "CoreMinimal.h"
 #include "Cfgs/BuildingConfig.h"
+#include "Data/BuildingRepairData.h"
 #include "Data/BuildingState.h"
 #include "GameFramework/Actor.h"
 #include "BaseBuilding.generated.h"
@@ -43,6 +44,11 @@ private:
 	float MaxHealth = 1.0f;
 	UPROPERTY(ReplicatedUsing=OnRep_CurrentHealth)
 	float CurrentHealth = 1.0f;
+	/** 建筑通用维修入口允许的最大交互距离。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Building|Repair", meta=(ClampMin="50.0", ClampMax="1000.0"))
+	float RepairAccessDistance = 300.0f;
+	UPROPERTY(ReplicatedUsing=OnRep_BuildingRepairData)
+	FBuildingRepairData BuildingRepairData;
 	UPROPERTY(Transient)
 	EBuildingHealthState BuildingHealthState = EBuildingHealthState::Normal;
 	bool bBuildingHealthStateInitialized = false;
@@ -51,6 +57,8 @@ private:
 	void OnRep_BuildingState();
 	UFUNCTION()
 	void OnRep_CurrentHealth();
+	UFUNCTION()
+	void OnRep_BuildingRepairData();
 	EBuildingHealthState CalculateBuildingHealthState() const;
 	void RefreshBuildingHealthState(bool bForceUpdate = false);
 
@@ -70,6 +78,7 @@ public:
 		float InCurrentHealth = 1.0f);
 	void SetBuildingState(EBuildingState InState);
 	void SetHealth(float InCurrentHealth, float InMaxHealth);
+	void SetBuildingRepairData(const FBuildingRepairData& InRepairData);
 
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnBuildingStateChanged, EBuildingState, NewState);
 	/** OnBuildingStateChanged 事件委托。 */
@@ -79,6 +88,10 @@ public:
 	/** OnBuildingHealthChanged 事件委托。 */
 	UPROPERTY(BlueprintAssignable, Category="Building")
 	FOnBuildingHealthChanged OnBuildingHealthChanged;
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnBuildingRepairStateChanged, const FBuildingRepairData&, RepairData);
+	/** 建筑维修任务状态变化事件。 */
+	UPROPERTY(BlueprintAssignable, Category="Building|Repair")
+	FOnBuildingRepairStateChanged OnBuildingRepairStateChanged;
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnBuildingHealthStateChanged, EBuildingHealthState, NewState);
 	/** 建筑耐久表现状态变化事件。 */
 	UPROPERTY(BlueprintAssignable, Category="Building|Presentation")
@@ -114,6 +127,18 @@ public:
 	/** 查询建筑当前耐久表现状态。 */
 	UFUNCTION(BlueprintPure, Category="Building|Presentation")
 	EBuildingHealthState GetBuildingHealthState() const { return BuildingHealthState; }
+	/** 建筑是否配置了维修道具。 */
+	UFUNCTION(BlueprintPure, Category="Building|Repair")
+	bool CanRepairBuilding() const { return !BuildingConfig.RepairItemIds.IsEmpty(); }
+	/** 建筑是否正在维修；维修中不能再次提交道具。 */
+	UFUNCTION(BlueprintPure, Category="Building|Repair")
+	bool IsBuildingRepairing() const { return BuildingRepairData.IsActive(); }
+	/** 查询当前建筑维修任务。 */
+	UFUNCTION(BlueprintPure, Category="Building|Repair")
+	FBuildingRepairData GetBuildingRepairData() const { return BuildingRepairData; }
+	/** 查询玩家是否在建筑通用维修入口范围内；血量为 0 仍允许查询。 */
+	UFUNCTION(BlueprintPure, Category="Building|Repair")
+	bool IsWithinRepairAccessRange(const APawn* Pawn) const;
 	/** 建筑只有建造完成且仍有生命值时才允许进入箱子等交互流程。 */
 	UFUNCTION(BlueprintPure, Category="Building")
 	virtual bool CanInteractWithBuilding() const;

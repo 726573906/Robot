@@ -6,6 +6,7 @@
 #include "ModularPlayerController.h"
 #include "Robot/Core/Prompt/RobotPromptSubsystem.h"
 #include "Robot/Modules/Buildings/Codex/CodexTypes.h"
+#include "Robot/Modules/Buildings/Data/BuildingRepairData.h"
 #include "Robot/Modules/Dialogue/RobotDialogueTypes.h"
 #include "Robot/Modules/Planting/PlantingTypes.h"
 #include "RobotPlayerController.generated.h"
@@ -184,6 +185,9 @@ public:
 	/** 启动建筑回收机；仓库必须只含 1-10 个建筑道具且没有待领取产物。 */
 	UFUNCTION(BlueprintCallable, Category="BuildingRecycler|Request")
 	bool Req_StartBuildingRecycling(AActor* BuildingActor);
+	/** 提交多个建筑维修道具，计时完成后统一恢复建筑血量。 */
+	UFUNCTION(BlueprintCallable, Category="Building|Repair")
+	bool Req_StartBuildingRepair(AActor* BuildingActor, const TArray<FBuildingRepairItemRequest>& Requests);
 	/** 使用维修台中指定槽位的受损核心及对应材料启动计时维修。 */
 	UFUNCTION(BlueprintCallable, Category="Repair|Request")
 	bool Req_StartCoreRepair(AActor* BuildingActor, int32 CoreSlot);
@@ -361,6 +365,8 @@ private:
 	void Req_StartBuildingRecyclingOnServer(AActor* BuildingActor, int32 RequestId);
 	UFUNCTION(Client, Reliable)
 	void Client_BuildingRecycleResult(int32 RequestId, bool bAccepted, AActor* BuildingActor);
+	UFUNCTION(Server, Reliable)
+	void Req_StartBuildingRepairOnServer(AActor* BuildingActor, const TArray<FBuildingRepairItemRequest>& Requests, int32 RequestId);
 	UFUNCTION(Server, Reliable)
 	void Req_StartCoreRepairOnServer(AActor* BuildingActor, int32 CoreSlot, int32 RequestId);
 	UFUNCTION(Server, Reliable)

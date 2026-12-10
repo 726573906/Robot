@@ -11,13 +11,30 @@ namespace
 	bool IsBuildingDataValid(const FBuildingData& Data)
 	{
 		const bool bLegacyHealth = Data.MaxHealth == -1.0f && Data.CurrentHealth == -1.0f;
-		const bool bValidHealth = Data.MaxHealth >= 1.0f && Data.CurrentHealth > 0.0f
+		const bool bValidHealth = Data.MaxHealth >= 1.0f && Data.CurrentHealth >= 0.0f
 			&& Data.CurrentHealth <= Data.MaxHealth;
+		bool bValidRepairData = !Data.RepairData.bRepairing
+			&& Data.RepairData.StartUnixSeconds == 0 && Data.RepairData.FinishUnixSeconds == 0
+			&& Data.RepairData.PendingRestoreHealth == 0.0f && Data.RepairData.Items.IsEmpty();
+		if (Data.RepairData.bRepairing)
+		{
+			bValidRepairData = Data.RepairData.StartUnixSeconds >= 0
+				&& Data.RepairData.FinishUnixSeconds > Data.RepairData.StartUnixSeconds
+				&& FMath::IsFinite(Data.RepairData.PendingRestoreHealth)
+				&& Data.RepairData.PendingRestoreHealth > 0.0f
+				&& !Data.RepairData.Items.IsEmpty();
+			for (const FBuildingRepairItemData& RepairItem : Data.RepairData.Items)
+			{
+				bValidRepairData = bValidRepairData && !RepairItem.ItemId.IsEmpty()
+					&& RepairItem.Count > 0 && FMath::IsFinite(RepairItem.RestoreHealth)
+					&& RepairItem.RestoreHealth > 0.0f && RepairItem.RepairSeconds > 0;
+			}
+		}
 		return !Data.UniqueId.IsEmpty() && !Data.ItemId.IsEmpty() && Data.Duration >= 0
 			&& Data.BuildStartTime >= 0 && Data.BuildTime >= -1
 			&& Data.ItemValue >= -1
 			&& FMath::IsFinite(Data.MaxHealth) && FMath::IsFinite(Data.CurrentHealth)
-			&& (bLegacyHealth || bValidHealth)
+			&& (bLegacyHealth || bValidHealth) && bValidRepairData
 			&& RobotSaveDataValidation::IsTransformValid(Data.Transform)
 			&& static_cast<uint8>(Data.State) <= static_cast<uint8>(EBuildingState::Complete);
 	}
@@ -125,6 +142,24 @@ bool UBuildingDataSaveGame::ValidateSaveData() const
 			|| (Journal.BuildingData.OwnerUserId != Journal.UserId
 				&& !RobotPlayerIdentity::IsValidServerPlayerId(Journal.BuildingData.OwnerUserId))
 			|| !bOperationValid || !bPhaseValid)
+		{
+			return false;
+		}
+	}
+	if (PendingRepairTransactions.Num() > 100000)
+	{
+		return false;
+	}
+	for (const TPair<FString, FBuildingRepairTransactionJournal>& Pair : PendingRepairTransactions)
+	{
+		const FBuildingRepairTransactionJournal& Journal = Pair.Value;
+		const bool bValidPhase = Journal.Phase == EBuildingRepairTransactionPhase::Prepared
+			|| Journal.Phase == EBuildingRepairTransactionPhase::InventoryCommitted
+			|| Journal.Phase == EBuildingRepairTransactionPhase::WorldCommitted;
+		if (Pair.Key.IsEmpty() || Journal.TransactionId != Pair.Key || Journal.UserId.IsEmpty()
+			|| Journal.BuildingUniqueId.IsEmpty() || !FMath::IsFinite(Journal.OldHealth)
+			|| !RobotSaveDataValidation::AreItemEntriesValid(Journal.OriginalItems)
+			|| !Journal.NewRepairData.IsActive() || !bValidPhase)
 		{
 			return false;
 		}

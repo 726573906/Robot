@@ -3,6 +3,7 @@
 
 #include "CoreMinimal.h"
 #include "BuildingState.h"
+#include "BuildingRepairData.h"
 #include "Robot/Modules/Buildings/Cfgs/BuildingConfig.h"
 #include "Robot/Modules/Buildings/UGCPartition/UGCPartitionSystem.h"
 #include "Robot/Modules/Items/Cfgs/ItemConfig.h"
@@ -43,6 +44,8 @@ class ROBOT_API UBuildingItem : public UObject
 	float MaxHealth = 1.0f;
 	UPROPERTY(Transient)
 	float CurrentHealth = 1.0f;
+	UPROPERTY(Transient)
+	FBuildingRepairData RepairData;
 	/** 建筑道具的实例值；放置、世界存档和拆除返还共用同一份权威数据。 */
 	UPROPERTY(Transient)
 	int32 ItemValue = 0;
@@ -76,7 +79,7 @@ public:
 	void SetData(FString InUniqueId, const FBuildingConfig& InBuildingConfig, const FItemConfig& InItemConfig,
 		const FTransform& InTransform, const int64& Time, const int64 InBuildTime,
 		FString InParentUniqueId, FString InOwnerUserId, const float InMaxHealth, const float InCurrentHealth,
-		const int32 InItemValue = -1)
+		const int32 InItemValue = -1, const FBuildingRepairData& InRepairData = FBuildingRepairData())
 	{
 		UniqueId = InUniqueId;
 		ParentUniqueId = InParentUniqueId;
@@ -88,6 +91,7 @@ public:
 		BuildTime = FMath::Max<int64>(0, InBuildTime);
 		MaxHealth = FMath::Max(1.0f, InMaxHealth);
 		CurrentHealth = FMath::Clamp(InCurrentHealth, 0.0f, MaxHealth);
+		RepairData = InRepairData;
 		ItemValue = InItemValue >= 0 ? InItemValue : FMath::Max(0, ItemConfig.TotalValue);
 		Guid = FGuid::NewGuid();
 		bChild = !ParentUniqueId.IsEmpty();
@@ -149,6 +153,16 @@ public:
 	void SetCurrentHealth(const float InCurrentHealth)
 	{
 		CurrentHealth = FMath::Clamp(InCurrentHealth, 0.0f, MaxHealth);
+	}
+
+	const FBuildingRepairData& GetRepairData() const
+	{
+		return RepairData;
+	}
+
+	void SetRepairData(const FBuildingRepairData& InRepairData)
+	{
+		RepairData = InRepairData;
 	}
 
 	int32 GetChildCount() const

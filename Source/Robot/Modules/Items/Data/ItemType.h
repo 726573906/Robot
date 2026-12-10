@@ -111,6 +111,14 @@ public:
 		return BuildingMaterial;
 	}
 
+	static constexpr int32 BuildingRepair = 2020;
+	/** 返回建筑维修道具类型编码；ItemConfig.Data1 为回复血量，Data2 为维修秒数。 */
+	UFUNCTION(BlueprintPure, Category="ItemType")
+	static int32 GetBuildingRepair()
+	{
+		return BuildingRepair;
+	}
+
 	static constexpr int32 TaskItem = 3000;
 	/** 返回任务道具类型编码。 */
 	UFUNCTION(BlueprintPure, Category="ItemType")

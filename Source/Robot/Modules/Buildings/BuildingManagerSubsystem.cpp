@@ -15,6 +15,7 @@
 #include "Robot/Modules/Buildings/SaveGame/BuildingDataSaveGame.h"
 #include "Robot/Modules/Crafting/CraftingSubsystem.h"
 #include "Robot/Modules/Items/InventorySubsystem.h"
+#include "Robot/Modules/Items/Data/ItemType.h"
 #include "Robot/Modules/Login/ServerSubsystem.h"
 #include "Robot/Modules/World/WorldContextSubsystem.h"
 #include "Robot/Modules/PlayerState/PlayerStateSubsystem.h"
@@ -275,7 +276,15 @@ void UBuildingManagerSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId
 			}
 			RecoverPendingTransactions(UserId, [this, UserId](const bool bTransactionsRecovered)
 			{
-				CompleteBuildingLoad(UserId, bTransactionsRecovered);
+				if (!bTransactionsRecovered)
+				{
+					CompleteBuildingLoad(UserId, false);
+					return;
+				}
+				RecoverPendingRepairTransactions(UserId, [this, UserId](const bool bRepairRecovered)
+				{
+					CompleteBuildingLoad(UserId, bRepairRecovered);
+				});
 			});
 		});
 	});
@@ -386,7 +395,8 @@ void UBuildingManagerSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 		});
 		return;
 	}
-	if (!bWorldDirty && ActiveBuildingTransactions.IsEmpty() && ActiveBuildingDestructions.IsEmpty())
+	if (!bWorldDirty && ActiveBuildingTransactions.IsEmpty() && ActiveBuildingDestructions.IsEmpty()
+		&& ActiveBuildingRepairTransactions.IsEmpty())
 	{
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
@@ -867,6 +877,205 @@ void UBuildingManagerSubsystem::RecoverPendingTransactions(const FUniqueNetIdRep
 	});
 }
 
+void UBuildingManagerSubsystem::RecoverPendingRepairTransactions(const FUniqueNetIdRepl& UserId,
+	const FRobotWriteSaveCallback& Callback)
+{
+	UBuildingDataSaveGame* SaveGame = GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl());
+	UInventorySubsystem* InventorySubsystem = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	if (!SaveGame || !InventorySubsystem || !InventorySubsystem->IsInventoryLoaded(UserId))
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+
+	FString NextTransactionId;
+	for (const TPair<FString, FBuildingRepairTransactionJournal>& Pair : SaveGame->PendingRepairTransactions)
+	{
+		if (RobotPlayerIdentity::MatchesStoredKey(Pair.Value.UserId, UserId)
+			&& !ActiveBuildingRepairTransactions.Contains(Pair.Value.BuildingUniqueId))
+		{
+			NextTransactionId = Pair.Key;
+			break;
+		}
+	}
+	if (NextTransactionId.IsEmpty())
+	{
+		if (Callback) Callback(true);
+		return;
+	}
+
+	const FBuildingRepairTransactionJournal* Journal = SaveGame->PendingRepairTransactions.Find(NextTransactionId);
+	if (!Journal)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	const FString BuildingUniqueId = Journal->BuildingUniqueId;
+	ActiveBuildingRepairTransactions.Add(BuildingUniqueId);
+	const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
+	const FRobotWriteSaveCallback Continue = [WeakThis, UserId, Callback](const bool bSucceeded)
+	{
+		if (UBuildingManagerSubsystem* Manager = WeakThis.Get())
+		{
+			if (bSucceeded)
+			{
+				Manager->RecoverPendingRepairTransactions(UserId, Callback);
+			}
+			else if (Callback)
+			{
+				Callback(false);
+			}
+		}
+		else if (Callback)
+		{
+			Callback(bSucceeded);
+		}
+	};
+	if (Journal->Phase == EBuildingRepairTransactionPhase::WorldCommitted)
+	{
+		FinishBuildingRepairTransaction(UserId, NextTransactionId, Continue);
+	}
+	else
+	{
+		AbortBuildingRepairTransaction(UserId, NextTransactionId, Continue);
+	}
+}
+
+void UBuildingManagerSubsystem::FinishBuildingRepairTransaction(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const FRobotWriteSaveCallback& Callback)
+{
+	UBuildingDataSaveGame* SaveGame = GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl());
+	UInventorySubsystem* InventorySubsystem = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	FBuildingRepairTransactionJournal* Journal = SaveGame
+		? SaveGame->PendingRepairTransactions.Find(TransactionId) : nullptr;
+	if (!SaveGame || !InventorySubsystem || !Journal)
+	{
+		ActiveBuildingRepairTransactions.Remove(Journal ? Journal->BuildingUniqueId : FString());
+		if (Callback) Callback(false);
+		return;
+	}
+
+	const FString BuildingUniqueId = Journal->BuildingUniqueId;
+	const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
+	InventorySubsystem->FinalizeInventoryTransaction(UserId, TransactionId,
+		[WeakThis, UserId, TransactionId, BuildingUniqueId, Callback](const bool bFinalized)
+		{
+			UBuildingManagerSubsystem* Manager = WeakThis.Get();
+			if (!Manager)
+			{
+				if (Callback) Callback(false);
+				return;
+			}
+			if (!bFinalized)
+			{
+				Manager->ScheduleBuildingTransactionRetry([WeakThis, UserId, TransactionId, Callback]()
+				{
+					if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
+					{
+						RetryManager->FinishBuildingRepairTransaction(UserId, TransactionId, Callback);
+					}
+				});
+				return;
+			}
+			if (UBuildingDataSaveGame* CurrentSave = Manager->GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl()))
+			{
+				CurrentSave->PendingRepairTransactions.Remove(TransactionId);
+			}
+			Manager->SaveBuildingsWithRetry([WeakThis, BuildingUniqueId, Callback](const bool bSaved)
+			{
+				if (UBuildingManagerSubsystem* CurrentManager = WeakThis.Get())
+				{
+					CurrentManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
+					// WorldCommitted + inventory 已经完成后，清理日志是幂等的；写盘失败时
+					// 保留日志，下一次加载会再次进入 Finish 流程。
+					if (Callback) Callback(bSaved || CurrentManager->GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl()) != nullptr);
+				}
+				else if (Callback)
+				{
+					Callback(false);
+				}
+			});
+		});
+}
+
+void UBuildingManagerSubsystem::AbortBuildingRepairTransaction(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const FRobotWriteSaveCallback& Callback)
+{
+	UBuildingDataSaveGame* SaveGame = GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl());
+	UInventorySubsystem* InventorySubsystem = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	FBuildingRepairTransactionJournal* Journal = SaveGame
+		? SaveGame->PendingRepairTransactions.Find(TransactionId) : nullptr;
+	if (!SaveGame || !InventorySubsystem || !Journal)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+
+	const FString BuildingUniqueId = Journal->BuildingUniqueId;
+	const FBuildingRepairData OldRepairData = Journal->OldRepairData;
+	const float OldHealth = Journal->OldHealth;
+	const TArray<FItemData> OriginalItems = Journal->OriginalItems;
+	if (UBuildingItem* Item = FindBuildingItem(BuildingUniqueId))
+	{
+		Item->SetRepairData(OldRepairData);
+		Item->SetCurrentHealth(OldHealth);
+		if (ABaseBuilding* Building = Cast<ABaseBuilding>(Item->Actor))
+		{
+			Building->SetBuildingRepairData(OldRepairData);
+			Building->SetHealth(OldHealth, Item->GetMaxHealth());
+		}
+		MarkWorldDirty();
+	}
+
+	const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
+	const auto FinishAbort = [WeakThis, UserId, TransactionId, BuildingUniqueId, Callback](const bool bRolledBack)
+	{
+		if (UBuildingManagerSubsystem* Manager = WeakThis.Get())
+		{
+			if (!bRolledBack)
+			{
+				Manager->ScheduleBuildingTransactionRetry([WeakThis, UserId, TransactionId, Callback]()
+				{
+					if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
+					{
+						RetryManager->AbortBuildingRepairTransaction(UserId, TransactionId, Callback);
+					}
+				});
+				return;
+			}
+			if (UBuildingDataSaveGame* CurrentSave = Manager->GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl()))
+			{
+				CurrentSave->PendingRepairTransactions.Remove(TransactionId);
+			}
+			Manager->SaveBuildingsWithRetry([WeakThis, BuildingUniqueId, Callback](const bool bSaved)
+			{
+				if (UBuildingManagerSubsystem* CurrentManager = WeakThis.Get())
+				{
+					CurrentManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
+					if (Callback) Callback(bSaved);
+				}
+			});
+		}
+		else if (Callback)
+		{
+			Callback(false);
+		}
+	};
+
+	if (InventorySubsystem->HasAppliedInventoryTransaction(UserId, TransactionId))
+	{
+		InventorySubsystem->RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems,
+			[FinishAbort](const bool bRolledBack) { FinishAbort(bRolledBack); });
+	}
+	else
+	{
+		FinishAbort(true);
+	}
+}
+
 void UBuildingManagerSubsystem::ProcessBuildingTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId, const FRobotWriteSaveCallback& Callback)
 {
 	UBuildingDataSaveGame* SaveGame = GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl());
@@ -977,7 +1186,8 @@ void UBuildingManagerSubsystem::ProcessBuildingTransaction(const FUniqueNetIdRep
 						CurrentJournal->BuildingData.UniqueId, CurrentJournal->BuildingData.Duration,
 						CurrentJournal->BuildingData.State, false, CurrentJournal->BuildingData.BuildStartTime,
 						CurrentJournal->BuildingData.BuildTime, false, CurrentJournal->BuildingData.MaxHealth,
-						CurrentJournal->BuildingData.CurrentHealth, CurrentJournal->BuildingData.ItemValue))
+						CurrentJournal->BuildingData.CurrentHealth, CurrentJournal->BuildingData.ItemValue,
+						CurrentJournal->BuildingData.RepairData))
 				{
 					Manager->AbortCreateBuildingTransaction(UserId, TransactionId, Callback);
 					return;
@@ -1172,6 +1382,7 @@ void UBuildingManagerSubsystem::Tick(float DeltaTime)
 	{
 		LastBuildingStateUpdateTime = World->GetTimeSeconds();
 		UpdateBuildingStates();
+		UpdateBuildingRepairs();
 	}
 	if (World && World->GetNetMode() != NM_Client && bBuildingsInitialized
 		&& World->GetTimeSeconds() - LastDestructionRecoveryTime >= 5.0
@@ -1214,7 +1425,15 @@ void UBuildingManagerSubsystem::Tick(float DeltaTime)
 				PendingTransactionRecoveryUsers.Remove(RobotPlayerIdentity::MakeKey(UserId));
 				RecoverPendingTransactions(UserId, [this, UserId](const bool bRecovered)
 				{
-					CompleteBuildingLoad(UserId, bRecovered);
+					if (!bRecovered)
+					{
+						CompleteBuildingLoad(UserId, false);
+						return;
+					}
+					RecoverPendingRepairTransactions(UserId, [this, UserId](const bool bRepairRecovered)
+					{
+						CompleteBuildingLoad(UserId, bRepairRecovered);
+					});
 				});
 			}
 		}
@@ -1242,7 +1461,7 @@ void UBuildingManagerSubsystem::Tick(float DeltaTime)
 	}
 }
 
-bool UBuildingManagerSubsystem::CreateBuilding(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId, const FString& OwnerUserId, const FString& ExistingUniqueId, const int64 ExistingDuration, const EBuildingState ExistingState, const bool bSaveImmediately, const int64 ExistingBuildStartTime, const int64 ExistingBuildTime, const bool bValidatePlacement, const float ExistingMaxHealth, const float ExistingCurrentHealth, const int32 ExistingItemValue)
+bool UBuildingManagerSubsystem::CreateBuilding(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId, const FString& OwnerUserId, const FString& ExistingUniqueId, const int64 ExistingDuration, const EBuildingState ExistingState, const bool bSaveImmediately, const int64 ExistingBuildStartTime, const int64 ExistingBuildTime, const bool bValidatePlacement, const float ExistingMaxHealth, const float ExistingCurrentHealth, const int32 ExistingItemValue, const FBuildingRepairData& ExistingRepairData)
 {
 	FBuildingConfig BuildingConfig;
 	FItemConfig ItemConfig;
@@ -1281,7 +1500,7 @@ bool UBuildingManagerSubsystem::CreateBuilding(const FString& ItemId, const FTra
 	const float MaxHealth = ExistingMaxHealth > 0.0f ? ExistingMaxHealth : FMath::Max(1.0f, BuildingConfig.MaxHealth);
 	const float CurrentHealth = ExistingCurrentHealth >= 0.0f ? FMath::Clamp(ExistingCurrentHealth, 0.0f, MaxHealth) : MaxHealth;
 	BuildingItem->SetData(UniqueId, BuildingConfig, ItemConfig, Transform, BuildStartTime, BuildTime,
-		ParentUniqueId, OwnerUserId, MaxHealth, CurrentHealth, ExistingItemValue);
+		ParentUniqueId, OwnerUserId, MaxHealth, CurrentHealth, ExistingItemValue, ExistingRepairData);
 	BuildingItem->SetState(ExistingState);
 	if (ParentUniqueId.IsEmpty())
 	{
@@ -1485,6 +1704,10 @@ bool UBuildingManagerSubsystem::CheckCreateBuilding(const FString& ItemId, const
 	{
 		return false;
 	}
+	if (IsPlacementOverlapping(BuildingConfig, Transform))
+	{
+		return false;
+	}
 	if (BuildingConfig.ContainerId.IsEmpty())
 	{
 		return ParentUniqueId.IsEmpty();
@@ -1608,6 +1831,24 @@ bool UBuildingManagerSubsystem::Client_IsPlacementOverlapping(const FBuildingCon
 	return false;
 }
 
+bool UBuildingManagerSubsystem::IsPlacementOverlapping(const FBuildingConfig& BuildingConfig, const FTransform& Transform) const
+{
+	for (const TPair<FString, TObjectPtr<UBuildingItem>>& Pair : BuildingItemIndex)
+	{
+		const UBuildingItem* ExistingBuilding = Pair.Value;
+		if (!ExistingBuilding || ExistingBuilding->IsRemoved())
+		{
+			continue;
+		}
+		if (DoConfiguredBoundsOverlap(BuildingConfig.OccupiedBounds, Transform,
+			ExistingBuilding->GetBuildingConfig().OccupiedBounds, ExistingBuilding->GetTransform()))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 bool UBuildingManagerSubsystem::SpawnBuilding(UBuildingItem* Item)
 {
 	if (!Item || Item->IsRemoved() || !Item->GetActorPath().IsValid())
@@ -1711,11 +1952,17 @@ bool UBuildingManagerSubsystem::CheckRemoveBuilding(const FString& UniqueId, con
 		*bOutFeatureBusy = false;
 	}
 	const UBuildingItem* Item = FindBuildingItem(UniqueId);
-	if (!Item || IsBuildingTreeBeingDestroyed(UniqueId) || IsBuildingTreeInTransaction(UniqueId) || OwnerUserId.IsEmpty()
+	if (!Item || IsBuildingTreeBeingDestroyed(UniqueId)
+		|| IsBuildingTreeInTransaction(UniqueId) || OwnerUserId.IsEmpty()
 		|| (!RobotPlayerIdentity::StoredKeysMatch(Item->GetOwnerUserId(), OwnerUserId)
 			&& (LegacyOwnerUserId.IsEmpty()
 				|| !Item->GetOwnerUserId().Equals(LegacyOwnerUserId, ESearchCase::CaseSensitive))))
 	{
+		return false;
+	}
+	if (Item->GetRepairData().IsActive())
+	{
+		if (bOutFeatureBusy) *bOutFeatureBusy = true;
 		return false;
 	}
 	if (Item->HasChildren())
@@ -1927,6 +2174,16 @@ float UBuildingManagerSubsystem::ApplyBuildingDamage(const FString& UniqueId, co
 		MarkWorldDirty();
 		return AppliedDamage;
 	}
+	if (!Item->GetBuildingConfig().RepairItemIds.IsEmpty())
+	{
+		Item->SetCurrentHealth(0.0f);
+		if (ABaseBuilding* Building = Cast<ABaseBuilding>(Item->Actor))
+		{
+			Building->SetHealth(0.0f, Item->GetMaxHealth());
+		}
+		MarkWorldDirty();
+		return AppliedDamage;
+	}
 
 	UBuildingDataSaveGame* SaveGame = GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl());
 	if (!SaveGame)
@@ -1988,6 +2245,278 @@ float UBuildingManagerSubsystem::ApplyBuildingDamage(const FString& UniqueId, co
 	return AppliedDamage;
 }
 
+
+bool UBuildingManagerSubsystem::GetBuildingRepairItemConfig(const FBuildingConfig& BuildingConfig,
+	const FString& ItemId, float& OutRestoreHealth, int64& OutRepairSeconds) const
+{
+	OutRestoreHealth = 0.0f;
+	OutRepairSeconds = 0;
+	if (ItemId.IsEmpty() || !BuildingConfig.RepairItemIds.Contains(ItemId))
+	{
+		return false;
+	}
+	FItemConfig ItemConfig;
+	if (!GetItemConfig(ItemId, ItemConfig)
+		|| ItemConfig.Type != FString::FromInt(UItemType::BuildingRepair))
+	{
+		return false;
+	}
+	const double RestoreHealth = FCString::Atod(*ItemConfig.Data1);
+	const double RepairSeconds = FCString::Atod(*ItemConfig.Data2);
+	if (!FMath::IsFinite(RestoreHealth) || RestoreHealth <= 0.0
+		|| !FMath::IsFinite(RepairSeconds) || RepairSeconds <= 0.0
+		|| RestoreHealth > static_cast<double>(TNumericLimits<float>::Max())
+		|| RepairSeconds >= static_cast<double>(MAX_int64))
+	{
+		return false;
+	}
+	OutRestoreHealth = static_cast<float>(RestoreHealth);
+	OutRepairSeconds = FMath::Max<int64>(1, FMath::CeilToInt64(RepairSeconds));
+	return true;
+}
+
+bool UBuildingManagerSubsystem::Client_CanStartBuildingRepair(const ABaseBuilding* Building,
+	const TArray<FBuildingRepairItemRequest>& Requests) const
+{
+	return IsValid(Building) && Building->CanRepairBuilding()
+		&& !Building->IsBuildingRepairing()
+		&& Building->GetCurrentHealth() < Building->GetMaxHealth()
+		&& !Requests.IsEmpty();
+}
+
+void UBuildingManagerSubsystem::Server_StartBuildingRepair(const FUniqueNetIdRepl& UserId,
+	ABaseBuilding* Building, const TArray<FBuildingRepairItemRequest>& Requests, TFunction<void(bool)> Callback)
+{
+	UpdateBuildingRepairs();
+	UBuildingItem* Item = IsValid(Building) ? FindBuildingItem(Building->GetUniqueId()) : nullptr;
+	UInventorySubsystem* InventorySubsystem = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	if (!GetWorld() || GetWorld()->GetNetMode() == NM_Client || !UserId.IsValid()
+		|| !IsValid(Building) || !Item || !InventorySubsystem || Requests.IsEmpty()
+		|| !Building->CanRepairBuilding() || Item->GetRepairData().IsActive()
+		|| Item->GetCurrentHealth() >= Item->GetMaxHealth()
+		|| ActiveBuildingRepairTransactions.Contains(Item->GetUniqueId())
+		|| IsBuildingTreeBeingDestroyed(Item->GetUniqueId())
+		|| IsBuildingTreeInTransaction(Item->GetUniqueId()))
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+
+	const TArray<FItemData> OriginalItems = InventorySubsystem->GetItemDatas(UserId);
+	TSet<int32> UsedSlots;
+	TMap<FString, int64> ItemCounts;
+	TArray<FBuildingRepairItemData> RepairItems;
+	float PendingRestoreHealth = 0.0f;
+	int64 TotalRepairSeconds = 0;
+	const FBuildingConfig BuildingConfig = Item->GetBuildingConfig();
+	for (const FBuildingRepairItemRequest& Request : Requests)
+	{
+		if (Request.InventorySlot < 0 || Request.Count <= 0 || UsedSlots.Contains(Request.InventorySlot))
+		{
+			if (Callback) Callback(false);
+			return;
+		}
+		UsedSlots.Add(Request.InventorySlot);
+		const FItemData* InventoryItem = OriginalItems.FindByPredicate([&Request](const FItemData& Candidate)
+		{
+			return Candidate.Slot == Request.InventorySlot;
+		});
+		if (!InventoryItem || InventoryItem->Count < Request.Count)
+		{
+			if (Callback) Callback(false);
+			return;
+		}
+		float RestoreHealth = 0.0f;
+		int64 RepairSeconds = 0;
+		if (!GetBuildingRepairItemConfig(BuildingConfig, InventoryItem->ItemId, RestoreHealth, RepairSeconds))
+		{
+			if (Callback) Callback(false);
+			return;
+		}
+		const double RestoreContribution = static_cast<double>(RestoreHealth)
+			* static_cast<double>(Request.Count);
+		if (!FMath::IsFinite(RestoreContribution)
+			|| RestoreContribution > static_cast<double>(TNumericLimits<float>::Max())
+			|| static_cast<double>(PendingRestoreHealth) + RestoreContribution
+			> static_cast<double>(TNumericLimits<float>::Max())
+			|| RepairSeconds > MAX_int64 / Request.Count
+			|| TotalRepairSeconds > MAX_int64 - RepairSeconds * Request.Count)
+		{
+			if (Callback) Callback(false);
+			return;
+		}
+		PendingRestoreHealth += static_cast<float>(RestoreContribution);
+		TotalRepairSeconds += RepairSeconds * Request.Count;
+		int64& ItemTotal = ItemCounts.FindOrAdd(InventoryItem->ItemId);
+		if (ItemTotal > MAX_int64 - Request.Count)
+		{
+			if (Callback) Callback(false);
+			return;
+		}
+		ItemTotal += Request.Count;
+		FBuildingRepairItemData& RepairItem = RepairItems.AddDefaulted_GetRef();
+		RepairItem.ItemId = InventoryItem->ItemId;
+		RepairItem.Count = Request.Count;
+		RepairItem.RestoreHealth = RestoreHealth;
+		RepairItem.RepairSeconds = RepairSeconds;
+	}
+	if (PendingRestoreHealth <= 0.0f || TotalRepairSeconds <= 0 || TotalRepairSeconds > MAX_int64 - GetNow())
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+
+	TArray<FItemData> Changes;
+	for (const TPair<FString, int64>& Pair : ItemCounts)
+	{
+		FItemData& Change = Changes.AddDefaulted_GetRef();
+		Change.ItemId = Pair.Key;
+		Change.Count = -Pair.Value;
+	}
+	const FString TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
+	const FString BuildingUniqueId = Item->GetUniqueId();
+	const FBuildingRepairData OldRepairData = Item->GetRepairData();
+	const float OldHealth = Item->GetCurrentHealth();
+	FBuildingRepairData NewRepairData;
+	NewRepairData.bRepairing = true;
+	NewRepairData.StartUnixSeconds = GetNow();
+	NewRepairData.FinishUnixSeconds = NewRepairData.StartUnixSeconds + TotalRepairSeconds;
+	NewRepairData.PendingRestoreHealth = PendingRestoreHealth;
+	NewRepairData.Items = MoveTemp(RepairItems);
+	ActiveBuildingRepairTransactions.Add(BuildingUniqueId);
+	const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
+	InventorySubsystem->ApplyInventoryBatchTransaction(UserId, TransactionId, Changes,
+		[WeakThis, UserId, TransactionId, BuildingUniqueId, OldRepairData, OldHealth,
+			NewRepairData, OriginalItems, Callback](const bool bInventorySaved)
+		{
+			UBuildingManagerSubsystem* Manager = WeakThis.Get();
+			if (!Manager)
+			{
+				if (Callback) Callback(false);
+				return;
+			}
+			if (!bInventorySaved)
+			{
+				Manager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
+				if (Callback) Callback(false);
+				return;
+			}
+			UBuildingItem* CurrentItem = Manager->FindBuildingItem(BuildingUniqueId);
+			if (!CurrentItem)
+			{
+				if (UInventorySubsystem* Inventory = Manager->GetGameInstance()
+					? Manager->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr)
+				{
+					Inventory->RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems,
+						[WeakThis, BuildingUniqueId, Callback](const bool)
+						{
+							if (UBuildingManagerSubsystem* CurrentManager = WeakThis.Get())
+							{
+								CurrentManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
+							}
+							if (Callback) Callback(false);
+						});
+				}
+				return;
+			}
+			CurrentItem->SetRepairData(NewRepairData);
+			if (ABaseBuilding* CurrentBuilding = Cast<ABaseBuilding>(CurrentItem->Actor))
+			{
+				CurrentBuilding->SetBuildingRepairData(NewRepairData);
+			}
+			Manager->MarkWorldDirty();
+			Manager->SaveDirtyBuildings([WeakThis, UserId, TransactionId, BuildingUniqueId,
+				OldRepairData, OldHealth, OriginalItems, Callback](const bool bSaved)
+			{
+				UBuildingManagerSubsystem* CurrentManager = WeakThis.Get();
+				if (!CurrentManager)
+				{
+					if (Callback) Callback(false);
+					return;
+				}
+				UInventorySubsystem* Inventory = CurrentManager->GetGameInstance()
+					? CurrentManager->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+				if (bSaved)
+				{
+					if (Inventory) Inventory->FinalizeInventoryTransaction(UserId, TransactionId);
+					CurrentManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
+					if (Callback) Callback(true);
+					return;
+				}
+				if (UBuildingItem* FailedItem = CurrentManager->FindBuildingItem(BuildingUniqueId))
+				{
+					FailedItem->SetRepairData(OldRepairData);
+					FailedItem->SetCurrentHealth(OldHealth);
+					if (ABaseBuilding* FailedBuilding = Cast<ABaseBuilding>(FailedItem->Actor))
+					{
+						FailedBuilding->SetBuildingRepairData(OldRepairData);
+						FailedBuilding->SetHealth(OldHealth, FailedItem->GetMaxHealth());
+					}
+					CurrentManager->MarkWorldDirty();
+				}
+				if (Inventory)
+				{
+					Inventory->RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems,
+						[WeakThis, BuildingUniqueId, Callback](const bool)
+						{
+							if (UBuildingManagerSubsystem* RollbackManager = WeakThis.Get())
+							{
+								RollbackManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
+							}
+							if (Callback) Callback(false);
+						});
+				}
+				else
+				{
+					CurrentManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
+					if (Callback) Callback(false);
+				}
+			});
+		});
+}
+
+void UBuildingManagerSubsystem::UpdateBuildingRepairs()
+{
+	if (!bBuildingsInitialized || !GetWorld() || GetWorld()->GetNetMode() == NM_Client)
+	{
+		return;
+	}
+	const int64 Now = GetNow();
+	bool bStateChanged = false;
+	auto UpdateItem = [this, Now, &bStateChanged](UBuildingItem* Item)
+	{
+		if (!Item || !Item->GetRepairData().IsActive() || Now < Item->GetRepairData().FinishUnixSeconds)
+		{
+			return;
+		}
+		const FBuildingRepairData CompletedData = Item->GetRepairData();
+		const double NewHealth = static_cast<double>(Item->GetCurrentHealth())
+			+ static_cast<double>(CompletedData.PendingRestoreHealth);
+		Item->SetCurrentHealth(static_cast<float>(FMath::Min(NewHealth,
+			static_cast<double>(Item->GetMaxHealth()))));
+		FBuildingRepairData EmptyData;
+		Item->SetRepairData(EmptyData);
+		if (ABaseBuilding* Building = Cast<ABaseBuilding>(Item->Actor))
+		{
+			Building->SetHealth(Item->GetCurrentHealth(), Item->GetMaxHealth());
+			Building->SetBuildingRepairData(EmptyData);
+		}
+		bStateChanged = true;
+	};
+	for (TPair<FString, FBuildingGroup>& Pair : BuildingMap)
+	{
+		UpdateItem(Pair.Value.BuildingItem);
+		for (TPair<FString, TObjectPtr<UBuildingItem>>& Child : Pair.Value.ChildrenItems)
+		{
+			UpdateItem(Child.Value);
+		}
+	}
+	if (bStateChanged)
+	{
+		MarkWorldDirty();
+	}
+}
 UBuildingItem* UBuildingManagerSubsystem::FindBuildingItem(const FString& UniqueId) const
 {
 	const TObjectPtr<UBuildingItem>* Item = BuildingItemIndex.Find(UniqueId);
@@ -2136,7 +2665,8 @@ bool UBuildingManagerSubsystem::InitBuildings(const TArray<FBuildingDatas>& Buil
 		if (!CreateBuilding(Building.Building.ItemId, Building.Building.Transform, Building.Building.ParentUniqueId,
 			Building.Building.OwnerUserId, Building.Building.UniqueId, Building.Building.Duration,
 			Building.Building.State, false, Building.Building.BuildStartTime, Building.Building.BuildTime, false,
-			Building.Building.MaxHealth, Building.Building.CurrentHealth, Building.Building.ItemValue))
+			Building.Building.MaxHealth, Building.Building.CurrentHealth, Building.Building.ItemValue,
+			Building.Building.RepairData))
 		{
 			UE_LOG(LogTemp, Error, TEXT("建筑存档根节点无法恢复：UniqueId=%s ItemId=%s"),
 				*Building.Building.UniqueId, *Building.Building.ItemId);
@@ -2162,7 +2692,7 @@ bool UBuildingManagerSubsystem::InitBuildings(const TArray<FBuildingDatas>& Buil
 				}
 				if (CreateBuilding(Item.ItemId, Item.Transform, Item.ParentUniqueId, Item.OwnerUserId,
 					Item.UniqueId, Item.Duration, Item.State, false, Item.BuildStartTime, Item.BuildTime, false,
-					Item.MaxHealth, Item.CurrentHealth, Item.ItemValue))
+					Item.MaxHealth, Item.CurrentHealth, Item.ItemValue, Item.RepairData))
 				{
 					if (!Item.SystemBuildingKey.IsEmpty()) SetSystemBuildingKey(Item.UniqueId, Item.SystemBuildingKey);
 					PendingChildren.RemoveAtSwap(Index);
@@ -2319,6 +2849,7 @@ void UBuildingManagerSubsystem::OnSpawnFinished(const FGuid Guid, AActor* SpawnA
 			Building->SetData(Item->GetBuildingConfig(), Item->GetUniqueId(), Item->GetParentUniqueId(),
 				Item->GetState(), Item->GetStartTime(), Item->GetBuildingTime(), Item->GetMaxHealth(),
 				Item->GetCurrentHealth());
+			Building->SetBuildingRepairData(Item->GetRepairData());
 			OnBuildingActorReady.Broadcast(Item->GetUniqueId(), Building);
 		}
 		//当前Actor有Parent
@@ -2413,7 +2944,15 @@ void UBuildingManagerSubsystem::OnDataAssetLoaded(FPrimaryAssetId AssetId)
 			}
 			RecoverPendingTransactions(UserId, [this, UserId](const bool bTransactionsRecovered)
 			{
-				CompleteBuildingLoad(UserId, bTransactionsRecovered);
+				if (!bTransactionsRecovered)
+				{
+					CompleteBuildingLoad(UserId, false);
+					return;
+				}
+				RecoverPendingRepairTransactions(UserId, [this, UserId](const bool bRepairRecovered)
+				{
+					CompleteBuildingLoad(UserId, bRepairRecovered);
+				});
 			});
 		});
 	}
@@ -2471,6 +3010,21 @@ void UBuildingManagerSubsystem::ValidateBuildingConfigs()
 		{
 			InvalidBuildingConfigIds.Add(Config->Id);
 			UE_LOG(LogTemp, Error, TEXT("建筑时间、生命值、子级数量或陷阱参数配置无效：ItemId=%s"), *Config->Id);
+		}
+		for (const FString& RepairItemId : Config->RepairItemIds)
+		{
+			FItemConfig RepairItemConfig;
+			const bool bHasRepairItemConfig = !RepairItemId.IsEmpty() && GetItemConfig(RepairItemId, RepairItemConfig);
+			const double RestoreHealth = bHasRepairItemConfig ? FCString::Atod(*RepairItemConfig.Data1) : 0.0;
+			const double RepairSeconds = bHasRepairItemConfig ? FCString::Atod(*RepairItemConfig.Data2) : 0.0;
+			if (!bHasRepairItemConfig
+				|| RepairItemConfig.Type != FString::FromInt(UItemType::BuildingRepair)
+				|| !FMath::IsFinite(RestoreHealth) || RestoreHealth <= 0.0
+				|| !FMath::IsFinite(RepairSeconds) || RepairSeconds <= 0.0)
+			{
+				UE_LOG(LogTemp, Error, TEXT("建筑维修道具配置无效：BuildingId=%s RepairItemId=%s，需要类型=%d且 Data1/Data2 为正数"),
+					*Config->Id, *RepairItemId, UItemType::BuildingRepair);
+			}
 		}
 	}
 
@@ -2563,6 +3117,7 @@ FBuildingData UBuildingManagerSubsystem::GetBuildingData(UBuildingItem* Item)
 	BuildingData.State = Item->GetState();
 	BuildingData.MaxHealth = Item->GetMaxHealth();
 	BuildingData.CurrentHealth = Item->GetCurrentHealth();
+	BuildingData.RepairData = Item->GetRepairData();
 	BuildingData.ItemValue = Item->GetValue();
 	return BuildingData;
 }
@@ -2659,6 +3214,7 @@ void UBuildingManagerSubsystem::TryAutoSaveBuildings()
 	UWorld* World = GetWorld();
 	if (!World || World->GetNetMode() == NM_Client || !bBuildingsInitialized || !bWorldDirty
 		|| bAutoSaveInFlight || !ActiveBuildingTransactions.IsEmpty() || !ActiveBuildingDestructions.IsEmpty()
+		|| !ActiveBuildingRepairTransactions.IsEmpty()
 		|| AutoSaveIntervalSeconds <= 0.0f)
 	{
 		return;

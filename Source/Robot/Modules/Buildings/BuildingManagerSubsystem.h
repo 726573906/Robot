@@ -7,10 +7,12 @@
 #include "Data/BuildingDatas.h"
 #include "Data/BuildingGroup.h"
 #include "Data/BuildingItem.h"
+#include "Data/BuildingRepairData.h"
 #include "Robot/Core/SaveGame/SaveGameSubsystem.h"
 #include "BuildingManagerSubsystem.generated.h"
 
 class UBuildingDataSaveGame;
+struct FBuildingRepairItemRequest;
 
 /** 建筑 Actor 用于运行时识别的统一标签。 */
 static const FString BuildingActorTag = "Building";
@@ -48,7 +50,7 @@ public:
 	FOnBuildingActorReady OnBuildingActorReady;
 
 	/** 在权威世界状态中创建一座建筑，可用于新建或存档恢复。 */
-	bool CreateBuilding(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId, const FString& OwnerUserId, const FString& ExistingUniqueId = FString(), int64 ExistingDuration = 0, EBuildingState ExistingState = EBuildingState::Building, bool bSaveImmediately = true, int64 ExistingBuildStartTime = 0, int64 ExistingBuildTime = -1, bool bValidatePlacement = true, float ExistingMaxHealth = -1.0f, float ExistingCurrentHealth = -1.0f, int32 ExistingItemValue = -1);
+	bool CreateBuilding(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId, const FString& OwnerUserId, const FString& ExistingUniqueId = FString(), int64 ExistingDuration = 0, EBuildingState ExistingState = EBuildingState::Building, bool bSaveImmediately = true, int64 ExistingBuildStartTime = 0, int64 ExistingBuildTime = -1, bool bValidatePlacement = true, float ExistingMaxHealth = -1.0f, float ExistingCurrentHealth = -1.0f, int32 ExistingItemValue = -1, const FBuildingRepairData& ExistingRepairData = FBuildingRepairData());
 	/** 从权威世界状态移除建筑并返回对应建筑道具 ID 和实例值。 */
 	bool RemoveBuilding(const FString& UniqueId, FString& ItemId, int32& NewValue, bool bSaveImmediately = true, bool bDiscardContainedItems = false);
 	/** 以背包和世界双存档事务创建建筑。 */
@@ -85,6 +87,12 @@ public:
 	bool SetSystemBuildingKey(const FString& UniqueId, const FString& SystemKey);
 	/** 在服务器上扣除建筑生命值，并在归零时启动可恢复的攻击销毁事务。 */
 	float ApplyBuildingDamage(const FString& UniqueId, float DamageAmount);
+	/** 客户端检查建筑维修入口是否具备基本条件。 */
+	bool Client_CanStartBuildingRepair(const ABaseBuilding* Building,
+		const TArray<FBuildingRepairItemRequest>& Requests) const;
+	/** 服务器提交建筑维修道具，扣除成功并写入维修任务后才返回成功。 */
+	void Server_StartBuildingRepair(const FUniqueNetIdRepl& UserId, ABaseBuilding* Building,
+		const TArray<FBuildingRepairItemRequest>& Requests, TFunction<void(bool)> Callback);
 	/** 判断建筑树当前是否被拆除、销毁或其他建筑事务锁定。 */
 	bool IsBuildingInteractionBlocked(const FString& UniqueId) const;
 	/** 判断建筑是否仍处于服务器权威拆除事务或攻击销毁事务中。 */
@@ -133,6 +141,12 @@ private:
 	void CompletePendingDestructionRecovery(bool bSucceeded);
 	/** 顺序恢复指定玩家未完成的建筑/背包事务。 */
 	void RecoverPendingTransactions(const FUniqueNetIdRepl& UserId, const FRobotWriteSaveCallback& Callback);
+	/** 顺序恢复指定玩家未完成的建筑维修/背包事务。 */
+	void RecoverPendingRepairTransactions(const FUniqueNetIdRepl& UserId, const FRobotWriteSaveCallback& Callback);
+	/** 完成一笔已写入建筑状态的维修事务并清理背包回执。 */
+	void FinishBuildingRepairTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId, const FRobotWriteSaveCallback& Callback);
+	/** 回滚一笔未完成的维修事务及其背包扣除。 */
+	void AbortBuildingRepairTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId, const FRobotWriteSaveCallback& Callback);
 	/** 按当前阶段继续执行单笔建筑事务。 */
 	void ProcessBuildingTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId, const FRobotWriteSaveCallback& Callback);
 	/** 清理已提交背包收据并最终完成建筑事务。 */
@@ -178,12 +192,16 @@ private:
 	bool GetItemConfig(const FString& ItemId, FItemConfig& Config) const;
 	/** 判断客户端预览变换是否与现有阻挡体重叠。 */
 	bool Client_IsPlacementOverlapping(const FBuildingConfig& BuildingConfig, const FTransform& Transform) const;
+	/** 服务端使用完整建筑索引执行权威 OccupiedBounds 重叠校验。 */
+	bool IsPlacementOverlapping(const FBuildingConfig& BuildingConfig, const FTransform& Transform) const;
 	/** 把单个运行时建筑节点转换为保存数据。 */
 	FBuildingData GetBuildingData(UBuildingItem* Item);
 	/** 按服务器世界时间推进单个建筑的建造状态。 */
 	bool CheckBuildingItemState(UBuildingItem* Item);
 	/** 批量推进建筑状态并广播完成事件。 */
 	void UpdateBuildingStates();
+	/** 按服务器世界时间结算到期的建筑维修任务。 */
+	void UpdateBuildingRepairs();
 	/** 标记建筑世界数据存在尚未保存的修改。 */
 	void MarkWorldDirty();
 	/** 在脏数据存在时提交建筑世界存档。 */
@@ -204,6 +222,9 @@ private:
 	FBuildingGroup* FindBuildingGroup(const FString& UniqueId);
 	/** 从运行时索引查找建筑所属的只读根分组。 */
 	const FBuildingGroup* FindBuildingGroup(const FString& UniqueId) const;
+	/** 返回维修道具配置的单件血量和耗时。 */
+	bool GetBuildingRepairItemConfig(const FBuildingConfig& BuildingConfig, const FString& ItemId,
+		float& OutRestoreHealth, int64& OutRepairSeconds) const;
 
 private:
 	/** 建筑配置数据表。 */
@@ -249,6 +270,8 @@ private:
 	TSet<FString> ActiveBuildingTransactions;
 	/** 当前正在执行攻击销毁的建筑根 ID。 */
 	TSet<FString> ActiveBuildingDestructions;
+	/** 当前正在提交维修道具和建筑存档的事务。 */
+	TSet<FString> ActiveBuildingRepairTransactions;
 	/** 本轮正在持久化清理的攻击销毁 ID。 */
 	TSet<FString> DestructionIdsInRecovery;
 	/** 正在写入首次攻击销毁墓碑的建筑 ID。 */

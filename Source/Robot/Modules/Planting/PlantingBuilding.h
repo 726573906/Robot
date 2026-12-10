@@ -36,6 +36,7 @@ class ROBOT_API APlantingBuilding : public ABaseBuilding
 public:
 	APlantingBuilding();
 	virtual void SetData(const FBuildingConfig&, const FString&, const FString&, EBuildingState, int64, int64, float, float) override;
+	virtual bool CanDismantleBuilding() const override;
 	virtual void HandleServerDismantled() override;
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly) TObjectPtr<USceneComponent> SceneRoot;
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly) TObjectPtr<UPlantingBuildingComponent> PlantingComponent;
@@ -68,6 +69,7 @@ class ROBOT_API ASeedHybridBuilding : public ABaseBuilding
 public:
 	ASeedHybridBuilding();
 	virtual void SetData(const FBuildingConfig&, const FString&, const FString&, EBuildingState, int64, int64, float, float) override;
+	virtual bool CanDismantleBuilding() const override;
 	virtual void HandleServerDismantled() override;
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly) TObjectPtr<USceneComponent> SceneRoot;
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly) TObjectPtr<USeedHybridBuildingComponent> HybridComponent;

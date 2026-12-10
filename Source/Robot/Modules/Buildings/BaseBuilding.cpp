@@ -45,6 +45,7 @@ void ABaseBuilding::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLif
 	DOREPLIFETIME(ThisClass, BuildingState);
 	DOREPLIFETIME(ThisClass, MaxHealth);
 	DOREPLIFETIME(ThisClass, CurrentHealth);
+	DOREPLIFETIME(ThisClass, BuildingRepairData);
 }
 
 void ABaseBuilding::SetData(const FBuildingConfig& InBuildingConfig, const FString& InUniqueId,
@@ -109,6 +110,25 @@ void ABaseBuilding::OnRep_CurrentHealth()
 {
 	RefreshBuildingHealthState();
 	OnBuildingHealthChanged.Broadcast(CurrentHealth, MaxHealth);
+}
+
+void ABaseBuilding::SetBuildingRepairData(const FBuildingRepairData& InRepairData)
+{
+	BuildingRepairData = InRepairData;
+	OnBuildingRepairStateChanged.Broadcast(BuildingRepairData);
+}
+
+void ABaseBuilding::OnRep_BuildingRepairData()
+{
+	OnBuildingRepairStateChanged.Broadcast(BuildingRepairData);
+}
+
+bool ABaseBuilding::IsWithinRepairAccessRange(const APawn* Pawn) const
+{
+	return IsValid(Pawn) && BuildingState == EBuildingState::Complete
+		&& FMath::IsFinite(RepairAccessDistance) && RepairAccessDistance >= 50.0f
+		&& FVector::DistSquared(Pawn->GetActorLocation(), GetActorLocation())
+		<= FMath::Square(FMath::Clamp(RepairAccessDistance, 50.0f, 1000.0f));
 }
 
 EBuildingHealthState ABaseBuilding::CalculateBuildingHealthState() const

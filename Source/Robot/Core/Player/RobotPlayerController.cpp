@@ -27,6 +27,7 @@
 #include "Robot/Modules/Dialogue/DialogueInteractionComponent.h"
 #include "Robot/Modules/Items/BaseStorageComponent.h"
 #include "Robot/Modules/Buildings/BuildingRecycler/BuildingRecyclerBuilding.h"
+#include "Robot/Modules/Buildings/BuildingManagerSubsystem.h"
 #include "Robot/Modules/Items/InventoryComponent.h"
 #include "Robot/Modules/Items/Data/ItemData.h"
 #include "Robot/Modules/Harvest/HarvestResourceComponent.h"
@@ -503,6 +504,27 @@ bool ARobotPlayerController::Req_StartBuildingRecycling(AActor* BuildingActor)
 	return true;
 }
 
+bool ARobotPlayerController::Req_StartBuildingRepair(AActor* BuildingActor,
+	const TArray<FBuildingRepairItemRequest>& Requests)
+{
+	const int32 RequestId = AllocateContainerRequestId();
+	UGameInstance* GameInstance = GetGameInstance();
+	UBuildingManagerSubsystem* BuildingManager = GameInstance
+		? GameInstance->GetSubsystem<UBuildingManagerSubsystem>() : nullptr;
+	ABaseBuilding* Building = Cast<ABaseBuilding>(BuildingActor);
+	if (!CanPerformGameplayActions() || !IsLocalRequest(this) || !BuildingManager
+		|| !Building || !Building->IsWithinRepairAccessRange(GetPawn())
+		|| !BuildingManager->Client_CanStartBuildingRepair(Building, Requests))
+	{
+		NotifyClientPrompt(TEXT("BuildingRepair.ClientValidationFailed"),
+			NSLOCTEXT("RobotPrompt", "BuildingRepairValidationFailed",
+				"无法开始维修：请确认建筑耐久、维修道具和当前维修状态。"),
+			ERobotPromptSeverity::Warning, RequestId);
+		return false;
+	}
+	Req_StartBuildingRepairOnServer(BuildingActor, Requests, RequestId);
+	return true;
+}
 bool ARobotPlayerController::Req_StartCoreRepair(AActor* BuildingActor, const int32 CoreSlot)
 {
 	const int32 RequestId = AllocateContainerRequestId();
@@ -1043,6 +1065,32 @@ void ARobotPlayerController::Client_BuildingRecycleResult_Implementation(const i
 	}
 }
 
+void ARobotPlayerController::Req_StartBuildingRepairOnServer_Implementation(AActor* BuildingActor,
+	const TArray<FBuildingRepairItemRequest>& Requests, const int32 RequestId)
+{
+	ARobotPlayerState* RobotPlayerState = GetRobotPlayerState();
+	UBuildingManagerSubsystem* BuildingManager = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UBuildingManagerSubsystem>() : nullptr;
+	ABaseBuilding* Building = Cast<ABaseBuilding>(BuildingActor);
+	if (!CanPerformGameplayActions() || !IsValid(RobotPlayerState) || !BuildingManager || !Building
+		|| !Building->IsWithinRepairAccessRange(RobotPlayerState->GetPawn()))
+	{
+		Client_CraftingRequestResult(RequestId, ERobotCraftingOperation::Start,
+			ERobotContainerRequestResult::ServerRejected, BuildingActor, TEXT("BuildingRepair"), INDEX_NONE, 0);
+		return;
+	}
+	const TWeakObjectPtr<ARobotPlayerController> WeakThis(this);
+	BuildingManager->Server_StartBuildingRepair(RobotPlayerState->GetUniqueId(), Building, Requests,
+		[WeakThis, RequestId, BuildingActor](const bool bAccepted)
+		{
+			if (ARobotPlayerController* Controller = WeakThis.Get())
+			{
+				Controller->Client_CraftingRequestResult(RequestId, ERobotCraftingOperation::Start,
+					bAccepted ? ERobotContainerRequestResult::Accepted : ERobotContainerRequestResult::ServerRejected,
+					BuildingActor, TEXT("BuildingRepair"), INDEX_NONE, 0);
+			}
+		});
+}
 void ARobotPlayerController::Req_StartCoreRepairOnServer_Implementation(AActor* BuildingActor,
 	const int32 CoreSlot, const int32 RequestId)
 {
