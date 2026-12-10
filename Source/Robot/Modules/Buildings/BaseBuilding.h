@@ -45,7 +45,7 @@ private:
 	UPROPERTY(ReplicatedUsing=OnRep_CurrentHealth)
 	float CurrentHealth = 1.0f;
 	/** 建筑通用维修入口允许的最大交互距离。 */
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Building|Repair", meta=(ClampMin="50.0", ClampMax="1000.0"))
+	UPROPERTY(EditDefaultsOnly, Category="Building|Repair", meta=(ClampMin="50.0", ClampMax="1000.0"))
 	float RepairAccessDistance = 300.0f;
 	UPROPERTY(ReplicatedUsing=OnRep_BuildingRepairData)
 	FBuildingRepairData BuildingRepairData;

@@ -1016,16 +1016,13 @@ void UBuildingManagerSubsystem::AbortBuildingRepairTransaction(const FUniqueNetI
 
 	const FString BuildingUniqueId = Journal->BuildingUniqueId;
 	const FBuildingRepairData OldRepairData = Journal->OldRepairData;
-	const float OldHealth = Journal->OldHealth;
 	const TArray<FItemData> OriginalItems = Journal->OriginalItems;
 	if (UBuildingItem* Item = FindBuildingItem(BuildingUniqueId))
 	{
 		Item->SetRepairData(OldRepairData);
-		Item->SetCurrentHealth(OldHealth);
 		if (ABaseBuilding* Building = Cast<ABaseBuilding>(Item->Actor))
 		{
 			Building->SetBuildingRepairData(OldRepairData);
-			Building->SetHealth(OldHealth, Item->GetMaxHealth());
 		}
 		MarkWorldDirty();
 	}
@@ -1960,7 +1957,7 @@ bool UBuildingManagerSubsystem::CheckRemoveBuilding(const FString& UniqueId, con
 	{
 		return false;
 	}
-	if (Item->GetRepairData().IsActive())
+	if (Item->GetRepairData().IsActive() || ActiveBuildingRepairTransactions.Contains(UniqueId))
 	{
 		if (bOutFeatureBusy) *bOutFeatureBusy = true;
 		return false;
@@ -2291,8 +2288,9 @@ void UBuildingManagerSubsystem::Server_StartBuildingRepair(const FUniqueNetIdRep
 	UBuildingItem* Item = IsValid(Building) ? FindBuildingItem(Building->GetUniqueId()) : nullptr;
 	UInventorySubsystem* InventorySubsystem = GetGameInstance()
 		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	UBuildingDataSaveGame* SaveGame = GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl());
 	if (!GetWorld() || GetWorld()->GetNetMode() == NM_Client || !UserId.IsValid()
-		|| !IsValid(Building) || !Item || !InventorySubsystem || Requests.IsEmpty()
+		|| !IsValid(Building) || !Item || !InventorySubsystem || !SaveGame || Requests.IsEmpty()
 		|| !Building->CanRepairBuilding() || Item->GetRepairData().IsActive()
 		|| Item->GetCurrentHealth() >= Item->GetMaxHealth()
 		|| ActiveBuildingRepairTransactions.Contains(Item->GetUniqueId())
@@ -2384,50 +2382,49 @@ void UBuildingManagerSubsystem::Server_StartBuildingRepair(const FUniqueNetIdRep
 	NewRepairData.FinishUnixSeconds = NewRepairData.StartUnixSeconds + TotalRepairSeconds;
 	NewRepairData.PendingRestoreHealth = PendingRestoreHealth;
 	NewRepairData.Items = MoveTemp(RepairItems);
+
+	FBuildingRepairTransactionJournal RepairJournal;
+	RepairJournal.TransactionId = TransactionId;
+	RepairJournal.UserId = RobotPlayerIdentity::MakeKey(UserId);
+	RepairJournal.BuildingUniqueId = BuildingUniqueId;
+	RepairJournal.OldRepairData = OldRepairData;
+	RepairJournal.OldHealth = OldHealth;
+	RepairJournal.NewRepairData = NewRepairData;
+	RepairJournal.OriginalItems = OriginalItems;
+	RepairJournal.Phase = EBuildingRepairTransactionPhase::Prepared;
+	SaveGame->PendingRepairTransactions.Add(TransactionId, MoveTemp(RepairJournal));
 	ActiveBuildingRepairTransactions.Add(BuildingUniqueId);
+	MarkWorldDirty();
 	const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
-	InventorySubsystem->ApplyInventoryBatchTransaction(UserId, TransactionId, Changes,
-		[WeakThis, UserId, TransactionId, BuildingUniqueId, OldRepairData, OldHealth,
-			NewRepairData, OriginalItems, Callback](const bool bInventorySaved)
+	SaveBuildingsWithRetry([WeakThis, UserId, TransactionId, BuildingUniqueId, Changes, Callback](const bool bPreparedSaved)
+	{
+		UBuildingManagerSubsystem* Manager = WeakThis.Get();
+		if (!Manager)
 		{
-			UBuildingManagerSubsystem* Manager = WeakThis.Get();
-			if (!Manager)
+			if (Callback) Callback(false);
+			return;
+		}
+		if (!bPreparedSaved)
+		{
+			if (UBuildingDataSaveGame* CurrentSave = Manager->GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl()))
 			{
-				if (Callback) Callback(false);
-				return;
+				CurrentSave->PendingRepairTransactions.Remove(TransactionId);
 			}
-			if (!bInventorySaved)
-			{
-				Manager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
-				if (Callback) Callback(false);
-				return;
-			}
-			UBuildingItem* CurrentItem = Manager->FindBuildingItem(BuildingUniqueId);
-			if (!CurrentItem)
-			{
-				if (UInventorySubsystem* Inventory = Manager->GetGameInstance()
-					? Manager->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr)
-				{
-					Inventory->RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems,
-						[WeakThis, BuildingUniqueId, Callback](const bool)
-						{
-							if (UBuildingManagerSubsystem* CurrentManager = WeakThis.Get())
-							{
-								CurrentManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
-							}
-							if (Callback) Callback(false);
-						});
-				}
-				return;
-			}
-			CurrentItem->SetRepairData(NewRepairData);
-			if (ABaseBuilding* CurrentBuilding = Cast<ABaseBuilding>(CurrentItem->Actor))
-			{
-				CurrentBuilding->SetBuildingRepairData(NewRepairData);
-			}
-			Manager->MarkWorldDirty();
-			Manager->SaveDirtyBuildings([WeakThis, UserId, TransactionId, BuildingUniqueId,
-				OldRepairData, OldHealth, OriginalItems, Callback](const bool bSaved)
+			Manager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
+			if (Callback) Callback(false);
+			return;
+		}
+
+		UInventorySubsystem* Inventory = Manager->GetGameInstance()
+			? Manager->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+		if (!Inventory)
+		{
+			Manager->AbortBuildingRepairTransaction(UserId, TransactionId,
+				[Callback](const bool) { if (Callback) Callback(false); });
+			return;
+		}
+		Inventory->ApplyInventoryBatchTransaction(UserId, TransactionId, Changes,
+			[WeakThis, UserId, TransactionId, BuildingUniqueId, Callback](const bool bInventorySaved)
 			{
 				UBuildingManagerSubsystem* CurrentManager = WeakThis.Get();
 				if (!CurrentManager)
@@ -2435,45 +2432,94 @@ void UBuildingManagerSubsystem::Server_StartBuildingRepair(const FUniqueNetIdRep
 					if (Callback) Callback(false);
 					return;
 				}
-				UInventorySubsystem* Inventory = CurrentManager->GetGameInstance()
-					? CurrentManager->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
-				if (bSaved)
+				if (!bInventorySaved)
 				{
-					if (Inventory) Inventory->FinalizeInventoryTransaction(UserId, TransactionId);
-					CurrentManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
-					if (Callback) Callback(true);
-					return;
-				}
-				if (UBuildingItem* FailedItem = CurrentManager->FindBuildingItem(BuildingUniqueId))
-				{
-					FailedItem->SetRepairData(OldRepairData);
-					FailedItem->SetCurrentHealth(OldHealth);
-					if (ABaseBuilding* FailedBuilding = Cast<ABaseBuilding>(FailedItem->Actor))
+					if (UBuildingDataSaveGame* CurrentSave = CurrentManager->GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl()))
 					{
-						FailedBuilding->SetBuildingRepairData(OldRepairData);
-						FailedBuilding->SetHealth(OldHealth, FailedItem->GetMaxHealth());
+						CurrentSave->PendingRepairTransactions.Remove(TransactionId);
 					}
 					CurrentManager->MarkWorldDirty();
-				}
-				if (Inventory)
-				{
-					Inventory->RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems,
-						[WeakThis, BuildingUniqueId, Callback](const bool)
+					CurrentManager->SaveBuildingsWithRetry([WeakThis, BuildingUniqueId, Callback](const bool)
+					{
+						if (UBuildingManagerSubsystem* FinalManager = WeakThis.Get())
 						{
-							if (UBuildingManagerSubsystem* RollbackManager = WeakThis.Get())
-							{
-								RollbackManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
-							}
-							if (Callback) Callback(false);
-						});
+							FinalManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
+						}
+						if (Callback) Callback(false);
+					});
+					return;
 				}
-				else
+
+				UBuildingDataSaveGame* CurrentSave = CurrentManager->GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl());
+				FBuildingRepairTransactionJournal* Journal = CurrentSave
+					? CurrentSave->PendingRepairTransactions.Find(TransactionId) : nullptr;
+				UBuildingItem* CurrentItem = CurrentManager->FindBuildingItem(BuildingUniqueId);
+				if (!Journal || !CurrentItem)
 				{
-					CurrentManager->ActiveBuildingRepairTransactions.Remove(BuildingUniqueId);
-					if (Callback) Callback(false);
+					CurrentManager->AbortBuildingRepairTransaction(UserId, TransactionId,
+						[Callback](const bool) { if (Callback) Callback(false); });
+					return;
 				}
+
+				Journal->Phase = EBuildingRepairTransactionPhase::InventoryCommitted;
+				CurrentItem->SetRepairData(Journal->NewRepairData);
+				if (ABaseBuilding* CurrentBuilding = Cast<ABaseBuilding>(CurrentItem->Actor))
+				{
+					CurrentBuilding->SetBuildingRepairData(Journal->NewRepairData);
+				}
+				CurrentManager->MarkWorldDirty();
+				CurrentManager->SaveBuildingsWithRetry([WeakThis, UserId, TransactionId, Callback](const bool bStateSaved)
+				{
+					UBuildingManagerSubsystem* StateManager = WeakThis.Get();
+					if (!StateManager)
+					{
+						if (Callback) Callback(false);
+						return;
+					}
+					if (!bStateSaved)
+					{
+						StateManager->AbortBuildingRepairTransaction(UserId, TransactionId,
+							[Callback](const bool) { if (Callback) Callback(false); });
+						return;
+					}
+
+					UBuildingDataSaveGame* StateSave = StateManager->GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl());
+					FBuildingRepairTransactionJournal* StateJournal = StateSave
+						? StateSave->PendingRepairTransactions.Find(TransactionId) : nullptr;
+					if (!StateJournal)
+					{
+						StateManager->AbortBuildingRepairTransaction(UserId, TransactionId,
+							[Callback](const bool) { if (Callback) Callback(false); });
+						return;
+					}
+					StateJournal->Phase = EBuildingRepairTransactionPhase::WorldCommitted;
+					StateManager->MarkWorldDirty();
+					StateManager->SaveBuildingsWithRetry([WeakThis, UserId, TransactionId, Callback](const bool bPhaseSaved)
+					{
+						UBuildingManagerSubsystem* PhaseManager = WeakThis.Get();
+						if (!PhaseManager)
+						{
+							if (Callback) Callback(false);
+							return;
+						}
+						if (!bPhaseSaved)
+						{
+							if (UBuildingDataSaveGame* FailedSave = PhaseManager->GetSaveGame<UBuildingDataSaveGame>(FUniqueNetIdRepl()))
+							{
+								if (FBuildingRepairTransactionJournal* FailedJournal = FailedSave->PendingRepairTransactions.Find(TransactionId))
+								{
+									FailedJournal->Phase = EBuildingRepairTransactionPhase::InventoryCommitted;
+								}
+							}
+							PhaseManager->AbortBuildingRepairTransaction(UserId, TransactionId,
+								[Callback](const bool) { if (Callback) Callback(false); });
+							return;
+						}
+						PhaseManager->FinishBuildingRepairTransaction(UserId, TransactionId, Callback);
+					});
+				});
 			});
-		});
+	});
 }
 
 void UBuildingManagerSubsystem::UpdateBuildingRepairs()

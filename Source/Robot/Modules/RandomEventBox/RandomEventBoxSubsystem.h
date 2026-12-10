@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Robot/Core/SaveGame/SaveGameSubsystem.h"
 #include "Cfgs/RandomEventBoxConfig.h"
+#include "Robot/Modules/Chest/Data/TreasureChestData.h"
 #include "SaveGame/RandomEventBoxSaveGame.h"
 #include "RandomEventBoxSubsystem.generated.h"
 
