@@ -47,6 +47,8 @@ public:
 	FString GetRewardReadLockKey(const UBaseStorageComponent* StorageComponent) const;
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Storage")
 	bool Server_CommitStorageOpen(UBaseStorageComponent* StorageComponent, ARobotPlayerState* Picker);
+	bool Server_CommitStorageOpenWithCallback(UBaseStorageComponent* StorageComponent, ARobotPlayerState* Picker,
+		const FRobotWriteSaveCallback& Callback);
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Storage")
 	bool Server_CommitStoragePut(UBaseStorageComponent* StorageComponent, ARobotPlayerState* Picker,
 		int32 InventorySlot, int32 StorageSlot, int64 Count);

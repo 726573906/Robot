@@ -133,6 +133,21 @@ bool UTreasureChestComponent::Server_Open(ARobotPlayerState* Picker)
 	return false;
 }
 
+bool UTreasureChestComponent::Server_OpenForRewardRead(ARobotPlayerState* Picker,
+	const TFunction<void(bool)>& Callback)
+{
+	if (!HasAuthority() || !Server_IsInitialized() || !IsValid(Picker)
+		|| !Server_IsWithinAccessRange(Picker->GetPawn()))
+	{
+		return false;
+	}
+	if (UTreasureChestSubsystem* Subsystem = GetWorld()->GetGameInstance()->GetSubsystem<UTreasureChestSubsystem>())
+	{
+		return Subsystem->Server_OpenChest(this, Picker, Callback);
+	}
+	return false;
+}
+
 bool UTreasureChestComponent::Server_IsInitialized() const
 {
 	return HasAuthority() && bInit && !UniqueId.IsEmpty();

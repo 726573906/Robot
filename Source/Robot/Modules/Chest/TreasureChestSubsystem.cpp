@@ -497,7 +497,8 @@ bool UTreasureChestSubsystem::Server_TakeItem(UTreasureChestComponent* TreasureC
 	return true;
 }
 
-bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker)
+bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker,
+	const FRobotWriteSaveCallback& Callback)
 {
 	if (!bWorldSaveReady || !IsValid(TreasureChest) || !IsValid(Picker) || !Picker->HasAuthority()
 		|| !TreasureChest->Server_IsInitialized() || !TreasureChest->Server_IsWithinAccessRange(Picker->GetPawn())
@@ -520,6 +521,7 @@ bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* Treasure
 	}
 	if (ChestData.bOpened)
 	{
+		if (Callback) Callback(true);
 		return true;
 	}
 	FTreasureChestOpenJournal ExistingOpen;
@@ -561,7 +563,7 @@ bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* Treasure
 		const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
 		const TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
 		Server_SaveSaveGame(WorldSaveId, SaveGame,
-			[WeakThis, WeakChest, WorldSaveId, Journal](const bool bPrepared)
+			[WeakThis, WeakChest, WorldSaveId, Journal, Callback](const bool bPrepared)
 			{
 				UTreasureChestSubsystem* Subsystem = WeakThis.Get();
 				UTreasureChestSaveGame* CurrentSave = Subsystem
@@ -574,13 +576,14 @@ bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* Treasure
 				{
 					CurrentSave->CancelPendingOpen(Journal.ChestId, Journal.TransactionId);
 					Subsystem->CommittingChestIds.Remove(Journal.ChestId);
+					if (Callback) Callback(false);
 					return;
 				}
 				UInventorySubsystem* CurrentInventory = Subsystem->GetGameInstance()
 					->GetSubsystem<UInventorySubsystem>();
 				if (!CurrentInventory)
 				{
-					Subsystem->CancelOpen(Journal);
+					Subsystem->CancelOpen(Journal, Callback);
 					return;
 				}
 				FItemData KeyChange;
@@ -591,12 +594,12 @@ bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* Treasure
 				KeyChanges.Add(KeyChange);
 				CurrentInventory->ApplyInventoryBatchTransaction(Journal.UserId, Journal.TransactionId,
 					KeyChanges,
-					[WeakThis, WeakChest, Journal](const bool bInventorySaved)
+					[WeakThis, WeakChest, Journal, Callback](const bool bInventorySaved)
 					{
 						if (UTreasureChestSubsystem* Inner = WeakThis.Get())
 						{
-							if (bInventorySaved) Inner->FinishOpen(WeakChest.Get(), Journal);
-							else Inner->CancelOpen(Journal);
+							if (bInventorySaved) Inner->FinishOpen(WeakChest.Get(), Journal, Callback);
+							else Inner->CancelOpen(Journal, Callback);
 						}
 					});
 			});
@@ -610,7 +613,7 @@ bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* Treasure
 	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
 	const TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
 	Server_SaveSaveGame(WorldSaveId, SaveGame,
-		[WeakThis, WeakChest, WorldSaveId, OriginalData](const bool bSaved)
+		[WeakThis, WeakChest, WorldSaveId, OriginalData, Callback](const bool bSaved)
 		{
 			if (UTreasureChestSubsystem* Subsystem = WeakThis.Get())
 			{
@@ -627,6 +630,7 @@ bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* Treasure
 						CurrentChest->Server_Init(OriginalData);
 					}
 				}
+				if (Callback) Callback(bSaved);
 			}
 		});
 	return true;
@@ -813,7 +817,7 @@ void UTreasureChestSubsystem::FinishTransfer(UTreasureChestComponent* TreasureCh
 }
 
 void UTreasureChestSubsystem::FinishOpen(UTreasureChestComponent* TreasureChest,
-	const FTreasureChestOpenJournal& Journal)
+	const FTreasureChestOpenJournal& Journal, const FRobotWriteSaveCallback& Callback)
 {
 	const FUniqueNetIdRepl WorldSaveId;
 	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
@@ -826,12 +830,13 @@ void UTreasureChestSubsystem::FinishOpen(UTreasureChestComponent* TreasureChest,
 		|| !SaveGame->CommitPendingOpen(Journal.ChestId, Journal.TransactionId, UpdatedData))
 	{
 		CommittingChestIds.Remove(Journal.ChestId);
+		if (Callback) Callback(false);
 		return;
 	}
 	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
 	const TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
 	Server_SaveSaveGame(WorldSaveId, SaveGame,
-		[WeakThis, WeakChest, WorldSaveId, Journal, OriginalData, UpdatedData](const bool bSaved)
+		[WeakThis, WeakChest, WorldSaveId, Journal, OriginalData, UpdatedData, Callback](const bool bSaved)
 		{
 			UTreasureChestSubsystem* Subsystem = WeakThis.Get();
 			if (!Subsystem) return;
@@ -842,6 +847,7 @@ void UTreasureChestSubsystem::FinishOpen(UTreasureChestComponent* TreasureChest,
 				if (CurrentSave) CurrentSave->RestoreFailedOpenCommit(OriginalData, Journal);
 				Subsystem->CommittingChestIds.Remove(Journal.ChestId);
 				Subsystem->SchedulePendingOpenRecovery();
+				if (Callback) Callback(false);
 				return;
 			}
 			UTreasureChestComponent* CurrentChest = WeakChest.Get();
@@ -856,10 +862,12 @@ void UTreasureChestSubsystem::FinishOpen(UTreasureChestComponent* TreasureChest,
 			{
 				Inventory->FinalizeInventoryTransaction(Journal.UserId, Journal.TransactionId);
 			}
+			if (Callback) Callback(true);
 		});
 }
 
-void UTreasureChestSubsystem::CancelOpen(const FTreasureChestOpenJournal& Journal)
+void UTreasureChestSubsystem::CancelOpen(const FTreasureChestOpenJournal& Journal,
+	const FRobotWriteSaveCallback& Callback)
 {
 	const FUniqueNetIdRepl WorldSaveId;
 	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
@@ -868,11 +876,12 @@ void UTreasureChestSubsystem::CancelOpen(const FTreasureChestOpenJournal& Journa
 		|| !SaveGame->CancelPendingOpen(Journal.ChestId, Journal.TransactionId))
 	{
 		CommittingChestIds.Remove(Journal.ChestId);
+		if (Callback) Callback(false);
 		return;
 	}
 	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
 	Server_SaveSaveGame(WorldSaveId, SaveGame,
-		[WeakThis, Journal, OriginalData](const bool bSaved)
+		[WeakThis, Journal, OriginalData, Callback](const bool bSaved)
 		{
 			if (UTreasureChestSubsystem* Subsystem = WeakThis.Get())
 			{
@@ -886,6 +895,7 @@ void UTreasureChestSubsystem::CancelOpen(const FTreasureChestOpenJournal& Journa
 					Subsystem->SchedulePendingOpenRecovery();
 				}
 				Subsystem->CommittingChestIds.Remove(Journal.ChestId);
+				if (Callback) Callback(false);
 			}
 		});
 }

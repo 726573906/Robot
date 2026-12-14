@@ -5,6 +5,7 @@
 #include "GarbagePileBuilding.generated.h"
 
 struct FGarbagePileConfig;
+struct FItemData;
 
 /** 世界公共垃圾堆；内容、刷新时间和彩蛋次数全部绑定建筑唯一 ID。 */
 UCLASS(Blueprintable)
@@ -28,7 +29,8 @@ public:
 	virtual void PrepareStorageDataAfterTransfer(FStorageItemDatas& Data,
 		const FStorageTransferJournal& Journal) const override;
 	virtual bool HasCustomStorageOpen() const override { return true; }
-	virtual bool Server_OpenStorage(UBaseStorageComponent* Storage, ARobotPlayerState* Picker) override;
+	virtual bool Server_OpenStorage(UBaseStorageComponent* Storage, ARobotPlayerState* Picker,
+		const TFunction<void(bool)>& Callback = TFunction<void(bool)>()) override;
 
 private:
 	static constexpr int32 GarbageStorageSlotCount = 30;

@@ -538,8 +538,9 @@ private:
 	UFUNCTION(Client, Reliable)
 	void Client_PlantingOperationResult(EPlantingOperationResult Result, const FString& ItemId, int64 ItemCount);
 
-	void StartTreasureChestRewardRead(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker, int32 RequestId);
-	void StartGarbagePileRewardRead(UBaseStorageComponent* Storage, ARobotPlayerState* Picker, int32 RequestId);
+	bool StartTreasureChestRewardRead(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker, int32 RequestId);
+	bool StartGarbagePileRewardRead(UBaseStorageComponent* Storage, ARobotPlayerState* Picker, int32 RequestId);
+	bool HasActiveRewardRead() const;
 	void CancelExistingRewardReads();
 	void HandleTreasureChestRewardReadStep(int32 RequestId);
 	void FinishTreasureChestRewardRead(int32 RequestId);
@@ -551,6 +552,7 @@ private:
 		ERobotTreasureChestRewardReadState State, int32 Slot, const FString& ItemId,
 		float DurationSeconds, int32 RemainingCount);
 	TMap<int32, FTreasureChestRewardReadSession> ActiveTreasureChestRewardReads;
+	bool bRewardReadOpenPending = false;
 
 	int32 NextContainerRequestId = 1;
 	int32 AllocateContainerRequestId();

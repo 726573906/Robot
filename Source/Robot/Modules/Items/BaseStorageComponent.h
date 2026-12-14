@@ -52,6 +52,8 @@ public:
 		const TFunction<void(bool)>& Callback = TFunction<void(bool)>());
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Storage")
 	virtual bool Server_Open(ARobotPlayerState* Picker);
+	virtual bool Server_OpenForRewardRead(ARobotPlayerState* Picker,
+		const TFunction<void(bool)>& Callback);
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Storage")
 	virtual bool Server_PutItem(ARobotPlayerState* Picker, int32 InventorySlot, int32 StorageSlot, int64 Count);
 	bool Server_IsOpened() const { return bOpened; }

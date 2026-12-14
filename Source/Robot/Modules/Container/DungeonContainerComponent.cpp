@@ -40,6 +40,20 @@ bool UDungeonContainerComponent::Server_Open(ARobotPlayerState* Picker)
 	return Super::Server_Open(Picker);
 }
 
+bool UDungeonContainerComponent::Server_OpenForRewardRead(ARobotPlayerState* Picker,
+	const TFunction<void(bool)>& Callback)
+{
+	if (!HasAuthority() || !IsValid(Picker) || !Picker->HasAuthority()
+		|| !Server_IsWithinAccessRange(Picker->GetPawn())) return false;
+	UGameInstance* GameInstance = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+	if (UDungeonContainerSubsystem* Subsystem = GameInstance
+		? GameInstance->GetSubsystem<UDungeonContainerSubsystem>() : nullptr)
+	{
+		if (!Subsystem->Server_PrepareContainer(this)) return false;
+	}
+	return Super::Server_OpenForRewardRead(Picker, Callback);
+}
+
 bool UDungeonContainerComponent::Server_TakeItem(ARobotPlayerState* Picker, const int32 Slot, const int64 Count)
 {
 	if (!HasAuthority() || !IsValid(Picker) || !Picker->HasAuthority()

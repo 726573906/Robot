@@ -128,7 +128,8 @@ void AGarbagePileBuilding::PrepareStorageDataAfterTransfer(FStorageItemDatas& Da
 	}
 }
 
-bool AGarbagePileBuilding::Server_OpenStorage(UBaseStorageComponent* Storage, ARobotPlayerState* Picker)
+bool AGarbagePileBuilding::Server_OpenStorage(UBaseStorageComponent* Storage, ARobotPlayerState* Picker,
+	const TFunction<void(bool)>& Callback)
 {
 	FGarbagePileConfig Config;
 	UPlayerStateSubsystem* PlayerState = GetGameInstance()
@@ -184,5 +185,5 @@ bool AGarbagePileBuilding::Server_OpenStorage(UBaseStorageComponent* Storage, AR
 				Data.GarbageLastEmptyInteractionUnixSeconds = Data.ItemDatas.IsEmpty() ? Now : 0;
 			}
 			return true;
-		});
+		}, Callback);
 }

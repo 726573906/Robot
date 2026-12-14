@@ -24,7 +24,8 @@ public:
 	virtual bool CanTakeStorageItem(UBaseStorageComponent*, ARobotPlayerState*, int32, int64) const { return true; }
 	virtual void PrepareStorageDataAfterTransfer(FStorageItemDatas&, const FStorageTransferJournal&) const {}
 	virtual bool HasCustomStorageOpen() const { return false; }
-	virtual bool Server_OpenStorage(UBaseStorageComponent*, ARobotPlayerState*) { return false; }
+	virtual bool Server_OpenStorage(UBaseStorageComponent*, ARobotPlayerState*,
+		const TFunction<void(bool)>& = TFunction<void(bool)>()) { return false; }
 	virtual void SetData(const FBuildingConfig& InBuildingConfig, const FString& InUniqueId = FString(),
 		const FString& InParentUniqueId = FString(), EBuildingState InState = EBuildingState::Building,
 		int64 InBuildStartTime = 0, int64 InBuildTime = 0, float InMaxHealth = 1.0f,

@@ -59,6 +59,8 @@ public:
 	bool Server_IsOpened() const { return bOpened; }
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="TreasureChest|Access")
 	virtual bool Server_Open(ARobotPlayerState* Picker);
+	virtual bool Server_OpenForRewardRead(ARobotPlayerState* Picker,
+		const TFunction<void(bool)>& Callback);
 
 	UFUNCTION(BlueprintNativeEvent, BlueprintAuthorityOnly, Category="TreasureChest|Access")
 	bool Server_CheckOpenRequirements(ARobotPlayerState* Picker, FText& OutFailureReason) const;

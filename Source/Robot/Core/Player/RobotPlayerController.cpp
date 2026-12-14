@@ -959,15 +959,50 @@ void ARobotPlayerController::Req_OpenStorageOnServer_Implementation(AActor* Stor
 	ARobotPlayerState* RobotPlayerState = GetRobotPlayerState();
 	UBaseStorageComponent* Storage = IsValid(StorageActor)
 		? StorageActor->GetComponentByClass<UBaseStorageComponent>() : nullptr;
-	const bool bAccepted = CanPerformGameplayActions()
-		&& IsValid(RobotPlayerState) && IsValid(Storage) && Storage->Server_Open(RobotPlayerState);
+	const bool bGarbagePile = IsValid(StorageActor) && StorageActor->IsA<AGarbagePileBuilding>();
+	if (bGarbagePile)
+	{
+		if (!CanPerformGameplayActions() || !IsValid(RobotPlayerState) || !IsValid(Storage)
+			|| HasActiveRewardRead())
+		{
+			Client_ContainerRequestResult(RequestId, ERobotContainerOperation::Open,
+				ERobotContainerRequestResult::ServerRejected, StorageActor, INDEX_NONE, 0);
+			return;
+		}
+		TWeakObjectPtr<ARobotPlayerController> WeakThis(this);
+		TWeakObjectPtr<UBaseStorageComponent> WeakStorage(Storage);
+		TWeakObjectPtr<ARobotPlayerState> WeakPicker(RobotPlayerState);
+		TWeakObjectPtr<AActor> WeakStorageActor(StorageActor);
+		TSharedRef<bool> bCallbackInvoked = MakeShared<bool>(false);
+		bRewardReadOpenPending = true;
+		const bool bStarted = Storage->Server_OpenForRewardRead(RobotPlayerState,
+			[WeakThis, WeakStorage, WeakPicker, WeakStorageActor, RequestId, bCallbackInvoked](const bool bOpened)
+			{
+				*bCallbackInvoked = true;
+				if (ARobotPlayerController* Controller = WeakThis.Get())
+				{
+					Controller->bRewardReadOpenPending = false;
+					const bool bReadStarted = bOpened && WeakStorage.IsValid() && WeakPicker.IsValid()
+						&& Controller->StartGarbagePileRewardRead(WeakStorage.Get(), WeakPicker.Get(), RequestId);
+					Controller->Client_ContainerRequestResult(RequestId, ERobotContainerOperation::Open,
+						bReadStarted ? ERobotContainerRequestResult::Accepted
+						: ERobotContainerRequestResult::ServerRejected,
+						WeakStorageActor.Get(), INDEX_NONE, 0);
+				}
+			});
+		if (!bStarted && !*bCallbackInvoked)
+		{
+			bRewardReadOpenPending = false;
+			Client_ContainerRequestResult(RequestId, ERobotContainerOperation::Open,
+				ERobotContainerRequestResult::ServerRejected, StorageActor, INDEX_NONE, 0);
+		}
+		return;
+	}
+	const bool bAccepted = CanPerformGameplayActions() && IsValid(RobotPlayerState) && IsValid(Storage)
+		&& Storage->Server_Open(RobotPlayerState);
 	Client_ContainerRequestResult(RequestId, ERobotContainerOperation::Open,
 		bAccepted ? ERobotContainerRequestResult::Accepted : ERobotContainerRequestResult::ServerRejected,
 		StorageActor, INDEX_NONE, 0);
-	if (bAccepted && IsValid(StorageActor) && StorageActor->IsA<AGarbagePileBuilding>())
-	{
-		StartGarbagePileRewardRead(Storage, RobotPlayerState, RequestId);
-	}
 }
 
 void ARobotPlayerController::Req_TakeStorageItemOnServer_Implementation(AActor* StorageActor,
@@ -1002,14 +1037,39 @@ void ARobotPlayerController::Req_OpenTreasureChestOnServer_Implementation(AActor
 	ARobotPlayerState* RobotPlayerState = GetRobotPlayerState();
 	UTreasureChestComponent* TreasureChest = IsValid(TreasureChestActor)
 		? TreasureChestActor->GetComponentByClass<UTreasureChestComponent>() : nullptr;
-	const bool bAccepted = CanPerformGameplayActions() && IsValid(RobotPlayerState) && IsValid(TreasureChest)
-		&& TreasureChest->Server_Open(RobotPlayerState);
-	Client_ContainerRequestResult(RequestId, ERobotContainerOperation::Open,
-		bAccepted ? ERobotContainerRequestResult::Accepted : ERobotContainerRequestResult::ServerRejected,
-		TreasureChestActor, INDEX_NONE, 0);
-	if (bAccepted)
+	if (!CanPerformGameplayActions() || HasActiveRewardRead()
+		|| !IsValid(RobotPlayerState) || !IsValid(TreasureChest))
 	{
-		StartTreasureChestRewardRead(TreasureChest, RobotPlayerState, RequestId);
+		Client_ContainerRequestResult(RequestId, ERobotContainerOperation::Open,
+			ERobotContainerRequestResult::ServerRejected, TreasureChestActor, INDEX_NONE, 0);
+		return;
+	}
+	TWeakObjectPtr<ARobotPlayerController> WeakThis(this);
+	TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
+	TWeakObjectPtr<ARobotPlayerState> WeakPicker(RobotPlayerState);
+	TWeakObjectPtr<AActor> WeakChestActor(TreasureChestActor);
+	TSharedRef<bool> bCallbackInvoked = MakeShared<bool>(false);
+	bRewardReadOpenPending = true;
+	const bool bStarted = TreasureChest->Server_OpenForRewardRead(RobotPlayerState,
+		[WeakThis, WeakChest, WeakPicker, WeakChestActor, RequestId, bCallbackInvoked](const bool bOpened)
+		{
+			*bCallbackInvoked = true;
+			if (ARobotPlayerController* Controller = WeakThis.Get())
+			{
+				Controller->bRewardReadOpenPending = false;
+				const bool bReadStarted = bOpened && WeakChest.IsValid() && WeakPicker.IsValid()
+					&& Controller->StartTreasureChestRewardRead(WeakChest.Get(), WeakPicker.Get(), RequestId);
+				Controller->Client_ContainerRequestResult(RequestId, ERobotContainerOperation::Open,
+					bReadStarted ? ERobotContainerRequestResult::Accepted
+					: ERobotContainerRequestResult::ServerRejected,
+					WeakChestActor.Get(), INDEX_NONE, 0);
+			}
+		});
+	if (!bStarted && !*bCallbackInvoked)
+	{
+		bRewardReadOpenPending = false;
+		Client_ContainerRequestResult(RequestId, ERobotContainerOperation::Open,
+			ERobotContainerRequestResult::ServerRejected, TreasureChestActor, INDEX_NONE, 0);
 	}
 }
 
@@ -1071,7 +1131,7 @@ void ARobotPlayerController::Req_CancelTreasureChestRewardReadOnServer_Implement
 		ChestActor, Slot, Count);
 }
 
-void ARobotPlayerController::StartTreasureChestRewardRead(UTreasureChestComponent* TreasureChest,
+bool ARobotPlayerController::StartTreasureChestRewardRead(UTreasureChestComponent* TreasureChest,
 	ARobotPlayerState* Picker, const int32 RequestId)
 {
 	UWorld* World = GetWorld();
@@ -1081,15 +1141,17 @@ void ARobotPlayerController::StartTreasureChestRewardRead(UTreasureChestComponen
 	if (!HasAuthority() || !World || !IsValid(TreasureChest) || !IsValid(Picker) || !ChestSubsystem
 		|| !TreasureChest->Server_IsInitialized())
 	{
-		return;
+		return false;
 	}
-
-	CancelExistingRewardReads();
+	if (HasActiveRewardRead())
+	{
+		return false;
+	}
 
 	const FString ChestId = TreasureChest->GetTreasureChestId();
 	if (!ChestSubsystem->BeginRewardReadLock(ChestId))
 	{
-		return;
+		return false;
 	}
 
 	TArray<FItemData> Items;
@@ -1118,7 +1180,7 @@ void ARobotPlayerController::StartTreasureChestRewardRead(UTreasureChestComponen
 	if (Session.Entries.IsEmpty())
 	{
 		ChestSubsystem->EndRewardReadLock(ChestId);
-		return;
+		return true;
 	}
 
 	ActiveTreasureChestRewardReads.Add(RequestId, MoveTemp(Session));
@@ -1132,9 +1194,10 @@ void ARobotPlayerController::StartTreasureChestRewardRead(UTreasureChestComponen
 			}
 		}, TreasureChestRewardReadTickSeconds, true);
 	HandleTreasureChestRewardReadStep(RequestId);
+	return true;
 }
 
-void ARobotPlayerController::StartGarbagePileRewardRead(UBaseStorageComponent* Storage,
+bool ARobotPlayerController::StartGarbagePileRewardRead(UBaseStorageComponent* Storage,
 	ARobotPlayerState* Picker, const int32 RequestId)
 {
 	UWorld* World = GetWorld();
@@ -1147,13 +1210,15 @@ void ARobotPlayerController::StartGarbagePileRewardRead(UBaseStorageComponent* S
 		|| !InventorySubsystem || !Storage->Server_IsInitialized()
 		|| !IsValid(Storage->GetOwner()) || !Storage->GetOwner()->IsA<AGarbagePileBuilding>())
 	{
-		return;
+		return false;
 	}
-
-	CancelExistingRewardReads();
+	if (HasActiveRewardRead())
+	{
+		return false;
+	}
 	if (!StorageSubsystem->BeginRewardReadLock(Storage))
 	{
-		return;
+		return false;
 	}
 
 	TArray<FItemData> Items;
@@ -1183,7 +1248,7 @@ void ARobotPlayerController::StartGarbagePileRewardRead(UBaseStorageComponent* S
 	if (Session.Entries.IsEmpty())
 	{
 		StorageSubsystem->EndRewardReadLock(Storage);
-		return;
+		return true;
 	}
 
 	ActiveTreasureChestRewardReads.Add(RequestId, MoveTemp(Session));
@@ -1197,6 +1262,23 @@ void ARobotPlayerController::StartGarbagePileRewardRead(UBaseStorageComponent* S
 			}
 		}, TreasureChestRewardReadTickSeconds, true);
 	HandleTreasureChestRewardReadStep(RequestId);
+	return true;
+}
+
+bool ARobotPlayerController::HasActiveRewardRead() const
+{
+	if (bRewardReadOpenPending)
+	{
+		return true;
+	}
+	for (const TPair<int32, FTreasureChestRewardReadSession>& Pair : ActiveTreasureChestRewardReads)
+	{
+		if (Pair.Value.OwnerController.Get() == this)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 void ARobotPlayerController::CancelExistingRewardReads()
@@ -1254,33 +1336,38 @@ void ARobotPlayerController::HandleTreasureChestRewardReadStep(const int32 Reque
 		}
 	}
 
-	if (!Session->Entries.IsValidIndex(Session->CurrentIndex))
+	while (Session->Entries.IsValidIndex(Session->CurrentIndex))
 	{
-		FinishTreasureChestRewardRead(RequestId);
-		return;
-	}
-	const FTreasureChestRewardReadEntry Entry = Session->Entries[Session->CurrentIndex];
-	Session->ElapsedSeconds += TreasureChestRewardReadTickSeconds;
-	if (Session->ElapsedSeconds + KINDA_SMALL_NUMBER < Entry.DurationSeconds)
-	{
-		return;
-	}
+		const FTreasureChestRewardReadEntry Entry = Session->Entries[Session->CurrentIndex];
+		if (Entry.DurationSeconds > KINDA_SMALL_NUMBER)
+		{
+			Session->ElapsedSeconds += TreasureChestRewardReadTickSeconds;
+			if (Session->ElapsedSeconds + KINDA_SMALL_NUMBER < Entry.DurationSeconds)
+			{
+				return;
+			}
+		}
 
-	BroadcastTreasureChestRewardReadState(*Session, ERobotTreasureChestRewardReadState::ItemCompleted,
-		Entry.Slot, Entry.ItemId, Entry.DurationSeconds,
-		Session->Entries.Num() - Session->CurrentIndex - 1);
-	++Session->CurrentIndex;
-	if (!Session->Entries.IsValidIndex(Session->CurrentIndex))
-	{
-		FinishTreasureChestRewardRead(RequestId);
-		return;
+		BroadcastTreasureChestRewardReadState(*Session, ERobotTreasureChestRewardReadState::ItemCompleted,
+			Entry.Slot, Entry.ItemId, Entry.DurationSeconds,
+			Session->Entries.Num() - Session->CurrentIndex - 1);
+		++Session->CurrentIndex;
+		if (!Session->Entries.IsValidIndex(Session->CurrentIndex))
+		{
+			FinishTreasureChestRewardRead(RequestId);
+			return;
+		}
+		Session->ElapsedSeconds = 0.0f;
+		Session->CurrentDurationSeconds = Session->Entries[Session->CurrentIndex].DurationSeconds;
+		BroadcastTreasureChestRewardReadState(*Session, ERobotTreasureChestRewardReadState::Started,
+			Session->Entries[Session->CurrentIndex].Slot, Session->Entries[Session->CurrentIndex].ItemId,
+			Session->Entries[Session->CurrentIndex].DurationSeconds,
+			Session->Entries.Num() - Session->CurrentIndex - 1);
+		if (Session->CurrentDurationSeconds > KINDA_SMALL_NUMBER)
+		{
+			return;
+		}
 	}
-	Session->ElapsedSeconds = 0.0f;
-	Session->CurrentDurationSeconds = Session->Entries[Session->CurrentIndex].DurationSeconds;
-	BroadcastTreasureChestRewardReadState(*Session, ERobotTreasureChestRewardReadState::Started,
-		Session->Entries[Session->CurrentIndex].Slot, Session->Entries[Session->CurrentIndex].ItemId,
-		Session->Entries[Session->CurrentIndex].DurationSeconds,
-		Session->Entries.Num() - Session->CurrentIndex - 1);
 }
 
 void ARobotPlayerController::FinishTreasureChestRewardRead(const int32 RequestId)

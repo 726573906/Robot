@@ -225,6 +225,26 @@ bool UBaseStorageComponent::Server_Open(ARobotPlayerState* Picker)
 	return false;
 }
 
+bool UBaseStorageComponent::Server_OpenForRewardRead(ARobotPlayerState* Picker,
+	const TFunction<void(bool)>& Callback)
+{
+	if (!HasAuthority() || !Server_IsInitialized() || !IsValid(Picker)
+		|| !Server_IsWithinAccessRange(Picker->GetPawn()))
+	{
+		return false;
+	}
+	if (AStorageActor* StorageActor = Cast<AStorageActor>(GetOwner());
+		StorageActor && StorageActor->HasCustomStorageOpen())
+	{
+		return StorageActor->Server_OpenStorage(this, Picker, Callback);
+	}
+	if (UPlayerStateSubsystem* PlayerStateSubsystem = GetWorld()->GetGameInstance()->GetSubsystem<UPlayerStateSubsystem>())
+	{
+		return PlayerStateSubsystem->Server_CommitStorageOpenWithCallback(this, Picker, Callback);
+	}
+	return false;
+}
+
 bool UBaseStorageComponent::Server_PutItem(ARobotPlayerState* Picker, const int32 InventorySlot,
 	const int32 StorageSlot, const int64 Count)
 {

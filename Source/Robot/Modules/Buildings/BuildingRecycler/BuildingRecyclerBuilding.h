@@ -7,6 +7,7 @@
 class ARobotPlayerState;
 class UBaseStorageComponent;
 class USceneComponent;
+struct FItemData;
 
 /** 建筑回收机：输入阶段使用槽 0-9，完成后产物占用固定 25 格仓库。 */
 UCLASS(ClassGroup=(Building), meta=(BlueprintSpawnableComponent))

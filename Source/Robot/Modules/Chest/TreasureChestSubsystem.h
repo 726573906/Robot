@@ -34,7 +34,8 @@ public:
 	bool Server_TakeItem(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker, int32 Slot, int64 Count,
 		bool bRequireAccessRange = true, bool bBypassRewardReadLock = false,
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
-	bool Server_OpenChest(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker);
+	bool Server_OpenChest(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker,
+		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	bool BeginRewardReadLock(const FString& ChestId);
 	void EndRewardReadLock(const FString& ChestId);
 	bool IsRewardReadLocked(const FString& ChestId) const;
@@ -61,8 +62,10 @@ private:
 	void FinishTransfer(UTreasureChestComponent* TreasureChest, const FTreasureChestTransferJournal& Journal,
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	void RecoverPendingTransfers();
-	void FinishOpen(UTreasureChestComponent* TreasureChest, const FTreasureChestOpenJournal& Journal);
-	void CancelOpen(const FTreasureChestOpenJournal& Journal);
+	void FinishOpen(UTreasureChestComponent* TreasureChest, const FTreasureChestOpenJournal& Journal,
+		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
+	void CancelOpen(const FTreasureChestOpenJournal& Journal,
+		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	void RecoverPendingOpens();
 	void SchedulePendingOpenRecovery();
 	void CompletePendingLoads(bool bSucceeded);
