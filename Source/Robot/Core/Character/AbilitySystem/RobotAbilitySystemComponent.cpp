@@ -988,6 +988,13 @@ void URobotAbilitySystemComponent::Server_SelectMechanicalCore_Implementation(co
 		return;
 	}
 	SelectedMechanicalCoreKey = CoreKey;
+	if (const FReplicatedMechanicalCoreState* SelectedState = MechanicalCoreCombatStates.Find(CoreKey))
+	{
+		if (ARobotCharacter* Character = Cast<ARobotCharacter>(GetAvatarActor()))
+		{
+			Character->Server_SetSelectedMechanicalCoreSlot(SelectedState->SlotIndex);
+		}
+	}
 }
 
 void URobotAbilitySystemComponent::Server_UseSelectedMechanicalCoreSkill_Implementation()
@@ -1424,7 +1431,36 @@ void URobotAbilitySystemComponent::Server_ClearMechanicalCoreCombatStates()
 	if (GetOwnerRole() != ROLE_Authority) return;
 	MechanicalCoreCombatStates.Reset();
 	MechanicalCoreResistanceStates.Reset();
+	MechanicalCoreProjectileConfigs.Reset();
 	RefreshMovementFromBuffs();
+}
+
+void URobotAbilitySystemComponent::Server_SetMechanicalCoreProjectileConfig(
+	const FString& CoreKey, const FMechanicalCoreProjectileConfig& Config)
+{
+	if (GetOwnerRole() != ROLE_Authority || CoreKey.IsEmpty())
+	{
+		return;
+	}
+	MechanicalCoreProjectileConfigs.Add(CoreKey, Config);
+}
+
+bool URobotAbilitySystemComponent::GetSelectedMechanicalCoreProjectileConfig(
+	FMechanicalCoreProjectileConfig& OutConfig, FString& OutCoreKey) const
+{
+	OutConfig = FMechanicalCoreProjectileConfig();
+	OutCoreKey = SelectedMechanicalCoreKey;
+	if (OutCoreKey.IsEmpty())
+	{
+		return false;
+	}
+	const FMechanicalCoreProjectileConfig* Config = MechanicalCoreProjectileConfigs.Find(OutCoreKey);
+	if (!Config || !Config->ProjectileClass)
+	{
+		return false;
+	}
+	OutConfig = *Config;
+	return true;
 }
 
 void URobotAbilitySystemComponent::GetMechanicalCoreDamageTypes(const TSubclassOf<URobotGameplayAbility> AbilityClass, FGameplayTagContainer& OutTypes) const

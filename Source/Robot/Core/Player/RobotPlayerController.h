@@ -19,6 +19,7 @@ class UBaseGameLayer;
 class UBaseModuleInit;
 class ARobotPlayerState;
 class UWorldMembershipComponent;
+class UWorldChatComponent;
 class UBankNPCInteractionComponent;
 
 UENUM(BlueprintType)
@@ -142,6 +143,9 @@ public:
 	/** 返回独立的世界成员列表与踢人通讯组件。 */
 	UFUNCTION(BlueprintPure, Category="World|Players")
 	UWorldMembershipComponent* GetWorldMembershipComponent() const { return WorldMembershipComponent; }
+	/** 返回世界聊天通讯组件。 */
+	UFUNCTION(BlueprintPure, Category="World|Chat")
+	UWorldChatComponent* GetWorldChatComponent() const { return WorldChatComponent; }
 	bool IsHeroLockedForStreaming() const { return bHeroLockedForStreaming; }
 	/** 小游戏占用玩家时复用角色移动、受伤锁；仅服务器调用。 */
 	bool Server_LockHeroForMiniGame();
@@ -340,6 +344,9 @@ private:
 	/** 独立的世界成员列表和踢人通讯组件。 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="World|Players", meta=(AllowPrivateAccess="true"))
 	TObjectPtr<UWorldMembershipComponent> WorldMembershipComponent;
+	/** 独立的世界聊天通讯组件。 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="World|Chat", meta=(AllowPrivateAccess="true"))
+	TObjectPtr<UWorldChatComponent> WorldChatComponent;
 	UFUNCTION(Server, Reliable)
 	void Req_OpenStorageOnServer(AActor* StorageActor, int32 RequestId);
 	UFUNCTION(Server, Reliable)

@@ -40,9 +40,12 @@ protected:
 
 	UFUNCTION()
 	void OnLifeTimerExpired();
+	virtual void HandleLifeTimerExpired();
 
 	UFUNCTION()
 	void OnOverlap(UPrimitiveComponent* OverlappedComponent, AActor* OtherActor, UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult);
+	virtual void HandleOverlap(UPrimitiveComponent* OverlappedComponent, AActor* OtherActor,
+		UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult);
 
 	UPROPERTY(Transient)
 	FGameplayTagContainer DamageTypesSnapshot;
@@ -53,4 +56,6 @@ public:
 	FORCEINLINE USphereComponent* GetCollisionComponent() const { return CollisionComponent; }
 
 	FORCEINLINE UProjectileMovementComponent* GetMovementComponent() const { return MovementComponent; }
+	FORCEINLINE float GetDamageSnapshot() const { return DamageSnapshot; }
+	FORCEINLINE const FGameplayTagContainer& GetDamageTypesSnapshot() const { return DamageTypesSnapshot; }
 };

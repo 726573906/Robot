@@ -677,7 +677,8 @@ void UMechanicalCoreSubsystem::RecoverNextTransaction(const FUniqueNetIdRepl& Us
 	});
 }
 
-void UMechanicalCoreSubsystem::RefreshEquippedCoreRuntime(const FUniqueNetIdRepl& UserId)
+void UMechanicalCoreSubsystem::RefreshEquippedCoreRuntime(const FUniqueNetIdRepl& UserId,
+	const bool bRebuildCoreActors, const bool bResetSelectedCore)
 {
 	UMechanicalCoreSaveGame* SaveGame = GetSaveGame<UMechanicalCoreSaveGame>(UserId);
 	ARobotPlayerState* PlayerState = FindPlayerState(UserId);
@@ -687,17 +688,20 @@ void UMechanicalCoreSubsystem::RefreshEquippedCoreRuntime(const FUniqueNetIdRepl
 	{
 		return;
 	}
+	FReplicatedMechanicalCoreState PreviousSelectedCore;
+	const bool bRestoreSelectedCore = !bResetSelectedCore
+		&& ASC->GetSelectedMechanicalCoreState(PreviousSelectedCore);
 	ASC->Server_ClearMechanicalCoreAttributes();
 	ASC->Server_ClearMechanicalCoreAbilities();
 	ASC->Server_ClearMechanicalCoreCombatStates();
 	FMechanicalCoreRuntimeCollection NewRuntime;
-	TArray<FSoftClassPath> ActorClasses;
+	TArray<FMechanicalCoreActorSpawnData> ActorData;
 	TArray<FReplicatedMechanicalCoreState> ReplicatedCoreStates;
 	bool bHasRadarCore = false;
 	const URobotTalentTreeComponent* TalentTree = PlayerState->GetTalentTreeComponent();
 	const int32 AvailableSlots = TalentTree
 		? FMath::Min(Character->GetMechanicalCoreSlotCount(), TalentTree->GetMechanicalCoreSlotCount()) : 0;
-	ActorClasses.SetNum(Character->GetMechanicalCoreSlotCount());
+	ActorData.SetNum(Character->GetMechanicalCoreSlotCount());
 	TArray<FMechanicalCoreData> SortedCores = SaveGame->EquippedCores;
 	SortedCores.Sort(SortCoreBySlot);
 	for (const FMechanicalCoreData& CoreData : SortedCores)
@@ -755,32 +759,53 @@ void UMechanicalCoreSubsystem::RefreshEquippedCoreRuntime(const FUniqueNetIdRepl
 		}
 		CombatState.CurrentAttributes = CurrentContributions;
 		CombatState.MaxAttributes = Attributes;
+		float CurrentCoreHealth = 0.0f;
+		float MaximumCoreHealth = 0.0f;
 		for (const TPair<FGameplayTag, float>& Pair : Attributes)
 		{
-			if (Pair.Value > UE_KINDA_SMALL_NUMBER && CurrentContributions.FindRef(Pair.Key) < Pair.Value - UE_KINDA_SMALL_NUMBER)
-			{
-				CombatState.bIsDamaged = true;
-				break;
-			}
+			MaximumCoreHealth += FMath::Max(0.0f, Pair.Value);
+			CurrentCoreHealth += FMath::Max(0.0f, CurrentContributions.FindRef(Pair.Key));
 		}
+		CombatState.bIsDamaged = MaximumCoreHealth > UE_KINDA_SMALL_NUMBER
+			&& CurrentCoreHealth <= UE_KINDA_SMALL_NUMBER;
 		CombatState.DamageShareWeight = Config.DamageShareWeight;
 		CombatState.EquipmentType = Config.EquipmentType;
 		CombatState.DamageTypes = Config.DamageTypes;
 		CombatState.AttackTemperatureDelta = Config.AttackTemperatureDelta;
 		CombatState.SkillEnergyCost = Config.SkillEnergyCost;
 		ASC->Server_SetMechanicalCoreCombatState(CombatState.CoreKey, CombatState, Config.BuffResistanceLevels);
+		ASC->Server_SetMechanicalCoreProjectileConfig(CombatState.CoreKey, Config.Projectile);
 		ReplicatedCoreStates.Add(CombatState);
 		if (Config.EquipmentType == RobotAttributeSystemTags::CoreEquipment_Radar && !CombatState.bIsDamaged)
 		{
 			bHasRadarCore = true;
 		}
-		ActorClasses[CoreData.SlotIndex] = Config.CoreActor;
+		FMechanicalCoreActorSpawnData& SpawnData = ActorData[CoreData.SlotIndex];
+		SpawnData.ActorClass = Config.CoreActor;
+		SpawnData.CoreKey = CombatState.CoreKey;
+		SpawnData.CollisionChannel = Config.Projectile.CoreCollisionChannel;
+		SpawnData.MaxHealth = MaximumCoreHealth;
+		SpawnData.CurrentHealth = CurrentCoreHealth;
 	}
 	ASC->Server_RefreshTotalAttributeState();
 	RuntimeCoresByUser.Add(RobotPlayerIdentity::MakeKey(UserId), MoveTemp(NewRuntime));
 	Character->Server_SetMechanicalCoreStates(ReplicatedCoreStates);
-	Character->Server_RefreshMechanicalCoreActors(ActorClasses);
-	ASC->ResetSelectedMechanicalCore();
+	if (bRebuildCoreActors)
+	{
+		Character->Server_RefreshMechanicalCoreActors(ActorData);
+	}
+	else
+	{
+		Character->Server_UpdateMechanicalCoreActors(ActorData);
+	}
+	if (bRestoreSelectedCore && !PreviousSelectedCore.CoreKey.IsEmpty())
+	{
+		ASC->Server_SelectMechanicalCore(PreviousSelectedCore.CoreKey);
+	}
+	else if (bResetSelectedCore)
+	{
+		ASC->ResetSelectedMechanicalCore();
+	}
 	if (UInventoryComponent* Inventory = PlayerState->GetComponentByClass<UInventoryComponent>())
 	{
 		Inventory->Server_RebuildCarryState();
@@ -1120,7 +1145,7 @@ bool UMechanicalCoreSubsystem::Server_ApplyAttributeDamage(const FUniqueNetIdRep
 	if (OutAppliedDamage > UE_KINDA_SMALL_NUMBER)
 	{
 		ActiveCoreDamageSaves.Add(UserKey);
-		RefreshEquippedCoreRuntime(UserId);
+		RefreshEquippedCoreRuntime(UserId, false, false);
 		const TWeakObjectPtr<UMechanicalCoreSubsystem> WeakThis(this);
 		Server_SaveSaveGame(UserId, SaveGame,
 			[WeakThis, UserId, UserKey, OriginalCores](const bool bSaved)
@@ -1135,7 +1160,7 @@ bool UMechanicalCoreSubsystem::Server_ApplyAttributeDamage(const FUniqueNetIdRep
 						{
 							CurrentSave->EquippedCores = OriginalCores;
 						}
-						Subsystem->RefreshEquippedCoreRuntime(UserId);
+						Subsystem->RefreshEquippedCoreRuntime(UserId, false, false);
 						UE_LOG(LogTemp, Error,
 							TEXT("核心受损存档失败，已恢复服务器运行态。UserId=%s"), *UserId.ToString());
 					}

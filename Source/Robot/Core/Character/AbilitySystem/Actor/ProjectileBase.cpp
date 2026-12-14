@@ -81,10 +81,20 @@ void AProjectileBase::Tick(float DeltaTime)
 
 void AProjectileBase::OnLifeTimerExpired()
 {
+	HandleLifeTimerExpired();
+}
+
+void AProjectileBase::HandleLifeTimerExpired()
+{
 	Destroy();
 }
 
 void AProjectileBase::OnOverlap(UPrimitiveComponent* OverlappedComponent, AActor* OtherActor, UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult)
+{
+	HandleOverlap(OverlappedComponent, OtherActor, OtherComp, OtherBodyIndex, bFromSweep, SweepResult);
+}
+
+void AProjectileBase::HandleOverlap(UPrimitiveComponent* OverlappedComponent, AActor* OtherActor, UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult)
 {
 	// 忽略自身和子弹拥有者
 	if (OtherActor == GetInstigator() || OtherActor == GetOwner())

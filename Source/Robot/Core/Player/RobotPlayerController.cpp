@@ -35,6 +35,7 @@
 #include "Robot/Modules/ShopNPC/BankNPCInteractionComponent.h"
 #include "Robot/Modules/TalentTree/TalentTreeComponent.h"
 #include "Robot/Modules/World/WorldMembershipComponent.h"
+#include "Robot/Modules/Chat/WorldChatComponent.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "GameFramework/Character.h"
@@ -94,6 +95,7 @@ ARobotPlayerController::ARobotPlayerController(const FObjectInitializer& ObjectI
 	: Super(ObjectInitializer)
 {
 	WorldMembershipComponent = CreateDefaultSubobject<UWorldMembershipComponent>(TEXT("WorldMembershipComponent"));
+	WorldChatComponent = CreateDefaultSubobject<UWorldChatComponent>(TEXT("WorldChatComponent"));
 }
 
 void ARobotPlayerController::Server_LockHero()

@@ -42,7 +42,8 @@ public:
 	void ResolvePendingEquipmentTransactions(const FUniqueNetIdRepl& UserId,
 		const FRobotWriteSaveCallback& Callback);
 	/** 根据核心独立存档重建运行时核心容器、技能、战斗状态和角色表现。 */
-	void RefreshEquippedCoreRuntime(const FUniqueNetIdRepl& UserId);
+	void RefreshEquippedCoreRuntime(const FUniqueNetIdRepl& UserId,
+		bool bRebuildCoreActors = true, bool bResetSelectedCore = true);
 	/** 返回当前所有带 PetId 的核心槽位和宠物 ID；每个槽位对应一个宠物实例。 */
 	void GetEquippedPetIds(const FUniqueNetIdRepl& UserId, TMap<int32, FString>& OutPetIds) const;
 	/** 查询实际运行中的宠物核心槽位，并返回该核心当前是否损坏。 */
@@ -72,6 +73,7 @@ public:
 
 	bool Server_ApplyAttributeDamage(const FUniqueNetIdRepl& UserId, FGameplayTag Attribute,
 		float Damage, float& OutAppliedDamage, bool& bOutTemporarilyBlocked);
+
 	static float CalculateWeightedDamageShares(const TArray<float>& CurrentValues,
 		const TArray<float>& Weights, float Damage, TArray<float>& OutLosses);
 	bool BuildCoreItemRepairPlan(const FItemData& CoreItem, const TArray<FItemData>& AvailableItems,

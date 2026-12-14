@@ -19,6 +19,7 @@
 #include "Robot/RobotLogChannels.h"
 #include "Robot/Core/Player/RobotPlayerController.h"
 #include "Robot/Core/Player/RobotPlayerState.h"
+#include "Robot/Modules/MechanicalCore/Actor/MechanicalCoreActor.h"
 #include "Net/UnrealNetwork.h"
 
 DEFINE_LOG_CATEGORY(LogTemplateCharacter);
@@ -199,6 +200,7 @@ void ARobotCharacter::Server_SetMechanicalCoreStates(const TArray<FReplicatedMec
 	if (!HasAuthority()) return;
 	ReplicatedMechanicalCoreStates = States;
 	OnRep_MechanicalCoreStates();
+	ApplyMechanicalCoreActorTransforms();
 	ForceNetUpdate();
 }
 
@@ -208,26 +210,93 @@ void ARobotCharacter::OnRep_MechanicalCoreStates()
 	OnMechanicalCoreStatesChanged.Broadcast();
 }
 
-void ARobotCharacter::Server_RefreshMechanicalCoreActors(const TArray<FSoftClassPath>& CoreActorClasses)
+void ARobotCharacter::OnRep_SelectedMechanicalCoreSlotIndex()
+{
+	ApplyMechanicalCoreActorTransforms();
+	OnMechanicalCoreSelectionChanged.Broadcast(SelectedMechanicalCoreSlotIndex);
+}
+
+void ARobotCharacter::Server_SetSelectedMechanicalCoreSlot(const int32 SlotIndex)
+{
+	if (!HasAuthority() || SlotIndex < 0 || SlotIndex >= GetMechanicalCoreSlotCount())
+	{
+		return;
+	}
+	SelectedMechanicalCoreSlotIndex = SlotIndex;
+	ApplyMechanicalCoreActorTransforms();
+	ForceNetUpdate();
+}
+
+bool ARobotCharacter::GetSelectedMechanicalCoreLaunchTransform(FTransform& OutTransform) const
+{
+	if (SpawnedMechanicalCoreActors.IsValidIndex(SelectedMechanicalCoreSlotIndex))
+	{
+		if (const AActor* CoreActor = SpawnedMechanicalCoreActors[SelectedMechanicalCoreSlotIndex])
+		{
+			OutTransform = CoreActor->GetActorTransform();
+			return true;
+		}
+	}
+	OutTransform = GetActorTransform();
+	return false;
+}
+
+void ARobotCharacter::ApplyMechanicalCoreActorTransforms()
+{
+	const bool bHasSelectedTransform = !SelectedMechanicalCoreTransform.Equals(FTransform::Identity);
+	for (int32 SlotIndex = 0; SlotIndex < SpawnedMechanicalCoreActors.Num(); ++SlotIndex)
+	{
+		AActor* CoreActor = SpawnedMechanicalCoreActors[SlotIndex];
+		if (!IsValid(CoreActor))
+		{
+			continue;
+		}
+		FTransform SlotTransform = FTransform::Identity;
+		bool bHasSlotTransform = false;
+		if (PreinstalledMechanicalCoreTransforms.IsValidIndex(SlotIndex))
+		{
+			SlotTransform = PreinstalledMechanicalCoreTransforms[SlotIndex];
+			bHasSlotTransform = true;
+		}
+		else if (MechanicalCoreActorSlots.IsValidIndex(SlotIndex))
+		{
+			SlotTransform = MechanicalCoreActorSlots[SlotIndex].RelativeTransform;
+			bHasSlotTransform = true;
+		}
+		if (bHasSelectedTransform && SlotIndex == SelectedMechanicalCoreSlotIndex)
+		{
+			SlotTransform = SelectedMechanicalCoreTransform;
+			bHasSlotTransform = true;
+		}
+		if (bHasSlotTransform)
+		{
+			CoreActor->SetActorRelativeTransform(SlotTransform);
+		}
+	}
+}
+
+void ARobotCharacter::Server_RefreshMechanicalCoreActors(const TArray<FMechanicalCoreActorSpawnData>& CoreActorData)
 {
 	if (!HasAuthority() || !GetWorld())
 	{
 		return;
 	}
 	Server_ClearMechanicalCoreActors();
-	SpawnedMechanicalCoreActors.SetNum(MechanicalCoreActorSlots.Num());
-	const int32 Count = FMath::Min(CoreActorClasses.Num(), MechanicalCoreActorSlots.Num());
+	SpawnedMechanicalCoreActors.SetNum(GetMechanicalCoreSlotCount());
+	const int32 Count = FMath::Min(CoreActorData.Num(), GetMechanicalCoreSlotCount());
 	for (int32 SlotIndex = 0; SlotIndex < Count; ++SlotIndex)
 	{
-		if (!CoreActorClasses[SlotIndex].IsValid())
+		const FMechanicalCoreActorSpawnData& Data = CoreActorData[SlotIndex];
+		if (!Data.ActorClass.IsValid())
 		{
 			continue;
 		}
-		UClass* LoadedClass = CoreActorClasses[SlotIndex].TryLoadClass<AActor>();
-		if (!LoadedClass || !LoadedClass->IsChildOf(AActor::StaticClass()))
+		UClass* LoadedClass = Data.ActorClass.TryLoadClass<AActor>();
+		if (!LoadedClass || !LoadedClass->IsChildOf(AMechanicalCoreActor::StaticClass()))
 		{
-			UE_LOG(LogTemplateCharacter, Warning, TEXT("机械核心 Actor 配置无效，Slot=%d Path=%s"),
-				SlotIndex, *CoreActorClasses[SlotIndex].ToString());
+			UE_LOG(LogTemplateCharacter, Warning,
+				TEXT("机械核心 Actor 必须继承 AMechanicalCoreActor，Slot=%d Path=%s"),
+				SlotIndex, *Data.ActorClass.ToString());
 			continue;
 		}
 		FActorSpawnParameters SpawnParameters;
@@ -241,11 +310,39 @@ void ARobotCharacter::Server_RefreshMechanicalCoreActors(const TArray<FSoftClass
 		}
 		CoreActor->SetReplicates(true);
 		CoreActor->SetReplicateMovement(true);
-		const FMechanicalCoreActorSlot& Slot = MechanicalCoreActorSlots[SlotIndex];
-		USceneComponent* AttachParent = Slot.SocketName.IsNone() ? GetRootComponent() : GetMesh();
-		CoreActor->AttachToComponent(AttachParent, FAttachmentTransformRules::KeepRelativeTransform, Slot.SocketName);
-		CoreActor->SetActorRelativeTransform(Slot.RelativeTransform);
+		const FMechanicalCoreActorSlot* LegacySlot = MechanicalCoreActorSlots.IsValidIndex(SlotIndex)
+			? &MechanicalCoreActorSlots[SlotIndex] : nullptr;
+		USceneComponent* AttachParent = !LegacySlot || LegacySlot->SocketName.IsNone()
+			? GetRootComponent() : GetMesh();
+		CoreActor->AttachToComponent(AttachParent, FAttachmentTransformRules::KeepRelativeTransform,
+			LegacySlot ? LegacySlot->SocketName : NAME_None);
+		if (AMechanicalCoreActor* MechanicalCoreActor = Cast<AMechanicalCoreActor>(CoreActor))
+		{
+			MechanicalCoreActor->InitializeMechanicalCoreActor(Data.CoreKey, SlotIndex,
+				Data.CurrentHealth, Data.MaxHealth, Data.CollisionChannel);
+		}
 		SpawnedMechanicalCoreActors[SlotIndex] = CoreActor;
+	}
+	ApplyMechanicalCoreActorTransforms();
+}
+
+void ARobotCharacter::Server_UpdateMechanicalCoreActors(
+	const TArray<FMechanicalCoreActorSpawnData>& CoreActorData)
+{
+	if (!HasAuthority())
+	{
+		return;
+	}
+	const int32 Count = FMath::Min(CoreActorData.Num(), SpawnedMechanicalCoreActors.Num());
+	for (int32 SlotIndex = 0; SlotIndex < Count; ++SlotIndex)
+	{
+		if (AMechanicalCoreActor* CoreActor = Cast<AMechanicalCoreActor>(
+			SpawnedMechanicalCoreActors[SlotIndex]))
+		{
+			const FMechanicalCoreActorSpawnData& Data = CoreActorData[SlotIndex];
+			CoreActor->UpdateMechanicalCoreActor(Data.CurrentHealth, Data.MaxHealth,
+				Data.CollisionChannel);
+		}
 	}
 }
 
@@ -270,6 +367,7 @@ void ARobotCharacter::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutL
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(ARobotCharacter, ReplicatedMechanicalCoreStates);
+	DOREPLIFETIME(ARobotCharacter, SelectedMechanicalCoreSlotIndex);
 }
 
 void ARobotCharacter::PreReplication(IRepChangedPropertyTracker& ChangedPropertyTracker)

@@ -6,6 +6,7 @@
 #include "AbilitySkillInterface.h"
 #include "AbilitySystemComponent.h"
 #include "Actor/ProjectileBase.h"
+#include "Robot/Modules/MechanicalCore/Actor/MechanicalCoreProjectile.h"
 #include "Robot/Core/Character/RobotCharacter.h"
 #include "Robot/Core/Character/AbilitySystem/RobotAbilitySystemComponent.h"
 
@@ -68,16 +69,43 @@ void URobotGameplayAbility::Server_SpawnRealProjectile(const FVector& StartLocat
 		return;
 	}
 	const AActor* Avatar = GetAvatarActorFromActorInfo();
-	if (!IsValid(Avatar) || FVector::DistSquared(StartLocation, Avatar->GetActorLocation()) > FMath::Square(500.0f))
+	const ARobotCharacter* Character = Cast<ARobotCharacter>(Avatar);
+	if (!IsValid(Avatar) || !Character
+		|| FVector::DistSquared(StartLocation, Avatar->GetActorLocation()) > FMath::Square(500.0f))
 	{
 		return;
 	}
-	// 延迟生成允许在 BeginPlay/首次复制前写入速度与伤害快照。
-	if (SkillData.ProjectileClass)
+	// 核心配置可以覆盖技能默认子弹；未配置时沿用技能的 ProjectileClass。
+	FMechanicalCoreProjectileConfig CoreProjectileConfig;
+	FString CoreKey;
+	const bool bHasCoreProjectile = RobotASC->GetSelectedMechanicalCoreProjectileConfig(
+		CoreProjectileConfig, CoreKey);
+	FVector ProjectileStartLocation = StartLocation;
+	FVector ProjectileDirection = Direction;
+	if (bHasCoreProjectile)
 	{
-		const FTransform SpawnTransform(Direction.Rotation(), StartLocation);
+		FTransform CoreLaunchTransform;
+		if (!Character->GetSelectedMechanicalCoreLaunchTransform(CoreLaunchTransform))
+		{
+			return;
+		}
+		ProjectileStartLocation = CoreLaunchTransform.GetLocation();
+		ProjectileDirection = CoreLaunchTransform.GetUnitAxis(EAxis::X).GetSafeNormal();
+	}
+	if (ProjectileStartLocation.ContainsNaN() || ProjectileDirection.ContainsNaN()
+		|| ProjectileDirection.IsNearlyZero() || !ProjectileDirection.IsNormalized()
+		|| FVector::DistSquared(ProjectileStartLocation, Avatar->GetActorLocation()) > FMath::Square(500.0f))
+	{
+		return;
+	}
+	const TSubclassOf<AProjectileBase> ProjectileClass = bHasCoreProjectile
+		? CoreProjectileConfig.ProjectileClass : SkillData.ProjectileClass;
+	// 延迟生成允许在 BeginPlay/首次复制前写入速度与伤害快照。
+	if (ProjectileClass)
+	{
+		const FTransform SpawnTransform(ProjectileDirection.Rotation(), ProjectileStartLocation);
 		AProjectileBase* RealProjectile = GetWorld()->SpawnActorDeferred<AProjectileBase>(
-			SkillData.ProjectileClass, SpawnTransform, GetAvatarActorFromActorInfo(),
+			ProjectileClass, SpawnTransform, GetAvatarActorFromActorInfo(),
 			Cast<APawn>(GetAvatarActorFromActorInfo()), ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 		if (RealProjectile)
 		{
@@ -87,8 +115,24 @@ void URobotGameplayAbility::Server_SpawnRealProjectile(const FVector& StartLocat
 			DamageTypes.AppendTags(CoreTypes);
 			const float Damage = RobotASC->GetFinalDamage()
 				* RobotASC->GetTemperatureOutputCoefficient();
-			RealProjectile->SetVelocity(Direction);
-			RealProjectile->SetDamageSnapshot(DamageTypes, Damage);
+			if (bHasCoreProjectile)
+			{
+				if (AMechanicalCoreProjectile* CoreProjectile = Cast<AMechanicalCoreProjectile>(RealProjectile))
+				{
+					CoreProjectile->InitializeMechanicalCoreProjectile(CoreKey, CoreProjectileConfig, Damage);
+					CoreProjectile->SetDamageSnapshot(DamageTypes,
+						Damage * FMath::Max(0.0f, CoreProjectileConfig.DamageMultiplier));
+				}
+				else
+				{
+					RealProjectile->SetDamageSnapshot(DamageTypes, Damage);
+				}
+			}
+			else
+			{
+				RealProjectile->SetDamageSnapshot(DamageTypes, Damage);
+			}
+			RealProjectile->SetVelocity(ProjectileDirection);
 			RealProjectile->FinishSpawning(SpawnTransform);
 			RealProjectile->ForceNetUpdate();
 			// 本次攻击的伤害和能耗都使用攻击前温度；核心温度变化影响后续攻击。

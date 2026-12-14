@@ -132,7 +132,7 @@ struct ROBOT_API FReplicatedMechanicalCoreState
 	/** 核心主动技能标签；无效表示该核心不可切换使用。 */
 	UPROPERTY(BlueprintReadOnly, meta=(Categories="Skill"))
 	FGameplayTag SkillTag;
-	/** 当前核心有任一配置属性低于最大值时视为损坏，技能不可释放。 */
+	/** 核心总属性归零时视为损坏，核心功能不可使用；部分损失仅用于破碎表现。 */
 	UPROPERTY(BlueprintReadOnly)
 	bool bIsDamaged = false;
 	UPROPERTY(BlueprintReadOnly)

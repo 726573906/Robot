@@ -44,6 +44,23 @@ struct FMechanicalCoreActorSlot
 	FTransform RelativeTransform = FTransform::Identity;
 };
 
+USTRUCT()
+struct FMechanicalCoreActorSpawnData
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FSoftClassPath ActorClass;
+	UPROPERTY()
+	FString CoreKey;
+	UPROPERTY()
+	float CurrentHealth = 0.0f;
+	UPROPERTY()
+	float MaxHealth = 0.0f;
+	UPROPERTY()
+	TEnumAsByte<ECollisionChannel> CollisionChannel = ECC_GameTraceChannel2;
+};
+
 DECLARE_LOG_CATEGORY_EXTERN(LogTemplateCharacter, Log, All);
 
 UCLASS(config=Game)
@@ -104,9 +121,21 @@ public:
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Robot|MechanicalCore")
 	TArray<FMechanicalCoreActorSlot> MechanicalCoreActorSlots;
+	/** 当前选中的核心显示位置；未配置时使用第一个安装槽位。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category="Robot|MechanicalCore", meta=(Show3DWidget))
+	FTransform SelectedMechanicalCoreTransform = FTransform::Identity;
+	/** 预安装核心的显示位置组，数组索引就是核心槽位。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category="Robot|MechanicalCore", meta=(Show3DWidget))
+	TArray<FTransform> PreinstalledMechanicalCoreTransforms;
 
-	int32 GetMechanicalCoreSlotCount() const { return MechanicalCoreActorSlots.Num(); }
-	void Server_RefreshMechanicalCoreActors(const TArray<FSoftClassPath>& CoreActorClasses);
+	int32 GetMechanicalCoreSlotCount() const
+	{
+		return FMath::Max(PreinstalledMechanicalCoreTransforms.Num(), MechanicalCoreActorSlots.Num());
+	}
+	void Server_RefreshMechanicalCoreActors(const TArray<FMechanicalCoreActorSpawnData>& CoreActorData);
+	void Server_UpdateMechanicalCoreActors(const TArray<FMechanicalCoreActorSpawnData>& CoreActorData);
+	void Server_SetSelectedMechanicalCoreSlot(int32 SlotIndex);
+	bool GetSelectedMechanicalCoreLaunchTransform(FTransform& OutTransform) const;
 	void Server_ClearMechanicalCoreActors();
 	void Server_SetMechanicalCoreStates(const TArray<FReplicatedMechanicalCoreState>& States);
 	/** 获取客户端已复制或服务器权威的核心槽位状态。 */
@@ -161,11 +190,15 @@ private:
 	ECollisionEnabled::Type PreDeathCapsuleCollisionEnabled = ECollisionEnabled::QueryAndPhysics;
 	UPROPERTY(ReplicatedUsing=OnRep_MechanicalCoreStates)
 	TArray<FReplicatedMechanicalCoreState> ReplicatedMechanicalCoreStates;
-	/** 当前会话选中的核心槽位，不参与复制和存档。 */
+	/** 当前会话选中的核心槽位，不参与存档，但由服务器复制用于统一显示位置。 */
+	UPROPERTY(ReplicatedUsing=OnRep_SelectedMechanicalCoreSlotIndex)
 	int32 SelectedMechanicalCoreSlotIndex = INDEX_NONE;
 	UFUNCTION()
 	void OnRep_MechanicalCoreStates();
+	UFUNCTION()
+	void OnRep_SelectedMechanicalCoreSlotIndex();
 	void ResetMechanicalCoreSelection();
+	void ApplyMechanicalCoreActorTransforms();
 
 public:
 	/** 获取射击起始位置（枪口或摄像机位置）。 */

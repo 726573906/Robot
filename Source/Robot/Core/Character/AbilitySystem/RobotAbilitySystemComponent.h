@@ -10,6 +10,7 @@
 #include "Robot/Modules/Player/Attribute/PlayerBaseAttributeContainer.h"
 #include "Robot/Modules/TalentTree/Attribute/TalentAttributeContainer.h"
 #include "Robot/Modules/MechanicalCore/Attribute/MechanicalCoreAttributeContainer.h"
+#include "Robot/Modules/MechanicalCore/Cfgs/MechanicalCoreConfig.h"
 #include "RobotAbilitySystemComponent.generated.h"
 
 class AActor;
@@ -193,6 +194,7 @@ private:
 	FTimerHandle NearDeathTimer;
 	TMap<FString, FReplicatedMechanicalCoreState> MechanicalCoreCombatStates;
 	TMap<FString, TMap<FGameplayTag, int32>> MechanicalCoreResistanceStates;
+	TMap<FString, FMechanicalCoreProjectileConfig> MechanicalCoreProjectileConfigs;
 	FTimerHandle AttributeTickTimer;
 	float BaseMoveSpeedWithoutBuff = 0.0f;
 	int32 DamageSequence = 0;
@@ -340,6 +342,8 @@ public:
 	bool Server_SetTalentAttributes(const TMap<FGameplayTag, float>& Attributes);
 	void Server_SetMechanicalCoreCombatState(const FString& CoreKey, const FReplicatedMechanicalCoreState& State, const TMap<FGameplayTag, int32>& Resistances);
 	void Server_ClearMechanicalCoreCombatStates();
+	void Server_SetMechanicalCoreProjectileConfig(const FString& CoreKey, const FMechanicalCoreProjectileConfig& Config);
+	bool GetSelectedMechanicalCoreProjectileConfig(FMechanicalCoreProjectileConfig& OutConfig, FString& OutCoreKey) const;
 	void GetMechanicalCoreDamageTypes(TSubclassOf<URobotGameplayAbility> AbilityClass, FGameplayTagContainer& OutTypes) const;
 	float GetMechanicalCoreAttackTemperatureDelta(TSubclassOf<URobotGameplayAbility> AbilityClass) const;
 	float GetMechanicalCoreSkillEnergyCost(TSubclassOf<URobotGameplayAbility> AbilityClass) const;
