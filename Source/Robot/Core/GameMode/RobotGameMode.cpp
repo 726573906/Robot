@@ -3,11 +3,13 @@
 #include "RobotGameMode.h"
 #include "RobotGameState.h"
 #include "Robot/Core/Character/RobotCharacter.h"
+#include "Robot/Core/Map/MapManagerSubsystem.h"
 #include "Robot/Core/Player/RobotPlayerController.h"
 #include "Robot/Core/Player/RobotPlayerState.h"
 #include "Robot/Core/System/RobotGameSession.h"
 #include "Robot/Modules/CharacterProfile/CharacterProfileSubsystem.h"
 #include "Robot/Modules/Login/ServerSubsystem.h"
+#include "Robot/Modules/Player/PlayerDataSubsystem.h"
 #include "Robot/Modules/World/WorldContextSubsystem.h"
 #include "Robot/Modules/World/WorldRegistrySubsystem.h"
 #include "OnlineSubsystemTypes.h"
@@ -218,10 +220,19 @@ void ARobotGameMode::Server_ActivatePlayerCharacter(APlayerController* PlayerCon
 		return;
 	}
 	RestartPlayer(PlayerController);
+	if (IsValid(PlayerController->GetPawn()) && IsValid(PlayerController->PlayerState))
+	{
+		if (UPlayerDataSubsystem* PlayerData = GetGameInstance()->GetSubsystem<UPlayerDataSubsystem>())
+		{
+			PlayerData->Server_OnPlayerCharacterActivated(PlayerController->PlayerState->GetUniqueId());
+		}
+	}
 }
 
 void ARobotGameMode::Logout(AController* Exiting)
 {
+	const ARobotPlayerController* RobotController = Cast<ARobotPlayerController>(Exiting);
+	const FName ExitingDungeonMapId = RobotController ? RobotController->GetDungeonMapInUse() : NAME_None;
 	FUniqueNetIdRepl UserId;
 	if (IsValid(Exiting) && IsValid(Exiting->PlayerState))
 	{
@@ -236,6 +247,13 @@ void ARobotGameMode::Logout(AController* Exiting)
 		}
 	}
 	Super::Logout(Exiting);
+	if (!ExitingDungeonMapId.IsNone())
+	{
+		if (UMapManagerSubsystem* MapManager = GetGameInstance()->GetSubsystem<UMapManagerSubsystem>())
+		{
+			MapManager->Server_TryUnloadMap(ExitingDungeonMapId, RobotController);
+		}
+	}
 }
 
 void ARobotGameMode::StartPlay()

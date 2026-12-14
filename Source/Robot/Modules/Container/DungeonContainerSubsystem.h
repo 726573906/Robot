@@ -6,6 +6,7 @@
 #include "SaveGame/DungeonContainerSaveGame.h"
 #include "DungeonContainerSubsystem.generated.h"
 
+struct FItemData;
 class ARobotPlayerState;
 class UContainerConfigDataAsset;
 class UDungeonContainerComponent;

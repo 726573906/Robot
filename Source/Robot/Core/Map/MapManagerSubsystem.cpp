@@ -7,6 +7,7 @@
 #include "RobotMapDataAsset.h"
 #include "Engine/AssetManager.h"
 #include "Engine/LevelStreamingDynamic.h"
+#include "Components/SceneComponent.h"
 #include "Engine/World.h"
 #include "Robot/Core/Player/RobotPlayerController.h"
 #include "TimerManager.h"
@@ -147,6 +148,7 @@ void UMapManagerSubsystem::Deinitialize()
 		}
 	}
 	LoadedLevels.Empty();
+	DungeonEntryPoints.Empty();
 	UnloadingLevels.Empty();
 	UnloadRequestAttempts.Empty();
 	NextUnloadRequestTimes.Empty();
@@ -335,6 +337,44 @@ bool UMapManagerSubsystem::LoadMap(const FName& MapId)
 	return true;
 }
 
+void UMapManagerSubsystem::RegisterDungeonEntryPoint(const FName MapId, USceneComponent* EntryPoint)
+{
+	if (!MapId.IsNone() && IsValid(EntryPoint))
+	{
+		DungeonEntryPoints.Add(MapId, EntryPoint);
+	}
+}
+
+void UMapManagerSubsystem::UnregisterDungeonEntryPoint(const FName MapId, const USceneComponent* EntryPoint)
+{
+	if (const TWeakObjectPtr<USceneComponent>* Existing = DungeonEntryPoints.Find(MapId);
+		Existing && Existing->Get() == EntryPoint)
+	{
+		DungeonEntryPoints.Remove(MapId);
+	}
+}
+
+bool UMapManagerSubsystem::GetDungeonReconnectPoint(const FName MapId, FTransform& OutTransform) const
+{
+	OutTransform = FTransform::Identity;
+	if (MapId.IsNone()) return false;
+	if (const TWeakObjectPtr<USceneComponent>* EntryPoint = DungeonEntryPoints.Find(MapId))
+	{
+		if (const USceneComponent* Component = EntryPoint->Get())
+		{
+			OutTransform = Component->GetComponentTransform();
+			return !OutTransform.ContainsNaN();
+		}
+	}
+	FVector Location;
+	FRotator Rotation;
+	if (GetMapStartPoint(MapId, Location, Rotation))
+	{
+		OutTransform = FTransform(Rotation, Location);
+		return true;
+	}
+	return false;
+}
 ULoadingProcessTask* UMapManagerSubsystem::ShowLoadingScreen(const FName& MapId)
 {
 	if (!IsRunningDedicatedServer())
@@ -450,9 +490,14 @@ bool UMapManagerSubsystem::RestoreMapAfterFailedUnload(const FName& MapId)
 	return true;
 }
 
-void UMapManagerSubsystem::Server_TryUnloadMap(const FName& MapId)
+void UMapManagerSubsystem::Server_TryUnloadMap(const FName& MapId, const APlayerController* IgnoredController)
 {
 	if (!GetWorld() || GetWorld()->GetNetMode() == NM_Client || MapId.IsNone())
+	{
+		return;
+	}
+	ULevelStreamingDynamic* const* LoadedLevel = LoadedLevels.Find(MapId);
+	if (!LoadedLevel || !IsValid(*LoadedLevel))
 	{
 		return;
 	}
@@ -460,9 +505,10 @@ void UMapManagerSubsystem::Server_TryUnloadMap(const FName& MapId)
 	for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
 	{
 		APlayerController* PlayerController = It->Get();
+		if (PlayerController == IgnoredController) continue;
 		if (const auto Controller = Cast<ARobotPlayerController>(PlayerController))
 		{
-			if (Controller->IsInDungeon(MapId))
+			if (Controller->IsUsingDungeonMap(MapId))
 			{
 				bMapStillInUse = true;
 				break;

@@ -2,6 +2,8 @@
 
 
 #include "PlayerDataSubsystem.h"
+#include "Robot/Core/Map/MapManagerSubsystem.h"
+#include "Robot/Core/Player/RobotPlayerController.h"
 #include "Robot/Core/Player/RobotPlayerIdentity.h"
 
 #include "Robot/Core/SaveGame/SaveGameSubsystem.h"
@@ -52,6 +54,14 @@ void UPlayerDataSubsystem::Server_QueueRuntimeDataSave(const FUniqueNetIdRepl& U
 	}
 	SaveGame->SetRuntimeData(RuntimeData);
 	ServerSaveGame(UserId);
+}
+
+void UPlayerDataSubsystem::Server_OnPlayerCharacterActivated(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid())
+	{
+		Init(UserId);
+	}
 }
 
 void UPlayerDataSubsystem::Server_ApplyBuildingAttributeRepair(const FUniqueNetIdRepl& UserId,
@@ -233,6 +243,19 @@ bool UPlayerDataSubsystem::Server_CaptureRuntimeData_Implementation(ARobotPlayer
 	{
 		OutData.bHasTransform = true;
 		OutData.Transform = Pawn->GetActorTransform();
+		if (const ARobotPlayerController* Controller = Cast<ARobotPlayerController>(PlayerState->GetPlayerController()))
+		{
+			const FName DungeonMapId = Controller->GetDungeonMapInUse();
+			FTransform ReconnectTransform;
+			if (!DungeonMapId.IsNone() && GetGameInstance())
+			{
+				if (const UMapManagerSubsystem* MapManager = GetGameInstance()->GetSubsystem<UMapManagerSubsystem>();
+					MapManager && MapManager->GetDungeonReconnectPoint(DungeonMapId, ReconnectTransform))
+				{
+					OutData.Transform = ReconnectTransform;
+				}
+			}
+		}
 	}
 	if (URobotAbilitySystemComponent* ASC = PlayerState->GetRobotAbilitySystemComponent())
 	{

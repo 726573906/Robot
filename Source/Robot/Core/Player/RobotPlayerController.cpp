@@ -1784,6 +1784,24 @@ void ARobotPlayerController::Client_UnloadLevelInstance_Implementation(const FNa
 	}
 }
 
+bool ARobotPlayerController::Server_EnterWorldDungeon(const FName MapId)
+{
+	if (!HasAuthority() || MapId.IsNone() || PendingMapOperationId != 0
+		|| (!CurrentMapId.IsNone() && CurrentMapId != MapId))
+	{
+		return false;
+	}
+	CurrentMapId = MapId;
+	return true;
+}
+
+void ARobotPlayerController::Server_LeaveWorldDungeon(const FName MapId)
+{
+	if (HasAuthority() && !MapId.IsNone() && PendingMapOperationId == 0 && CurrentMapId == MapId)
+	{
+		CurrentMapId = NAME_None;
+	}
+}
 void ARobotPlayerController::Req_LoadLevel_Implementation(const FName& MapId)
 {
 	if (!CanPerformGameplayActions() || MapId.IsNone() || !CurrentMapId.IsNone()

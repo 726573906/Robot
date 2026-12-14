@@ -1,6 +1,7 @@
 #include "DungeonContainerSubsystem.h"
 
 #include "DungeonContainerComponent.h"
+#include "Data/ContainerConfigDataAsset.h"
 #include "Robot/Core/DataAsset/DataAssetSubsystem.h"
 #include "Robot/Core/Player/RobotPlayerIdentity.h"
 #include "Robot/Core/Player/RobotPlayerState.h"
@@ -243,7 +244,11 @@ bool UDungeonContainerSubsystem::Server_EnterDungeon(const FString& DungeonId, A
 	if (!bWorldSaveReady || DungeonId.IsEmpty() || !IsValid(PlayerState)
 		|| !PlayerState->HasAuthority() || !PlayerState->CanPerformGameplayActions()) return false;
 	int64 Day = 0;
-	if (!GetCurrentDay(Day) || !MarkDungeonRefresh(DungeonId, Day)) return false;
+	if (!GetCurrentDay(Day)) return false;
+	FDungeonRefreshState* State = nullptr;
+	if (!GetDungeonState(DungeonId, State) || !State) return false;
+	if (State->LastRefreshDay == Day) return true;
+	if (!MarkDungeonRefresh(DungeonId, Day)) return false;
 	const FUniqueNetIdRepl WorldId;
 	if (UDungeonContainerSaveGame* Save = GetSaveGame<UDungeonContainerSaveGame>(WorldId))
 	{

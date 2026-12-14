@@ -333,6 +333,23 @@ public:
 	{
 		return !MapId.IsNone() && CurrentMapId == MapId;
 	}
+	/** 已在副本内或正在加载该副本时，服务器都必须视为仍在使用该地图。 */
+	bool IsUsingDungeonMap(const FName& MapId) const
+	{
+		return IsInDungeon(MapId)
+			|| (!MapId.IsNone() && PendingMapOperationId != 0
+				&& PendingMapOperation == ERobotMapStreamingOperation::Load && PendingMapId == MapId);
+	}
+	FName GetDungeonMapInUse() const
+	{
+		if (!CurrentMapId.IsNone()) return CurrentMapId;
+		return PendingMapOperationId != 0 && PendingMapOperation == ERobotMapStreamingOperation::Load
+			? PendingMapId : NAME_None;
+	}
+	bool Server_EnterWorldDungeon(FName MapId);
+	void Server_LeaveWorldDungeon(FName MapId);
+
+
 	void Server_Teleport(FVector Location, FRotator Rotation);
 
 private:

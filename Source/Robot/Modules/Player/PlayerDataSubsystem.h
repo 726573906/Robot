@@ -21,6 +21,8 @@ public:
 	void Server_SaveRuntimeData(const FUniqueNetIdRepl& UserId,
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	void Server_QueueRuntimeDataSave(const FUniqueNetIdRepl& UserId);
+	/** 角色 Pawn 创建完成后重试应用已加载的运行时数据，消除登录回调顺序依赖。 */
+	void Server_OnPlayerCharacterActivated(const FUniqueNetIdRepl& UserId);
 	void Server_ApplyBuildingAttributeRepair(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
 		FGameplayTag Attribute, float RestoreAmount, const FRobotWriteSaveCallback& Callback);
 	void Server_FinalizeBuildingAttributeRepair(const FUniqueNetIdRepl& UserId,

@@ -7,8 +7,10 @@
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "MapManagerSubsystem.generated.h"
 
+class APlayerController;
 class ULoadingProcessTask;
 class ULevelStreamingDynamic;
+class USceneComponent;
 class UDataTable;
 
 UCLASS(Config=Game, DefaultConfig)
@@ -20,6 +22,7 @@ class ROBOT_API UMapManagerSubsystem : public UGameInstanceSubsystem
 	TSoftObjectPtr<UDataTable> Map;
 	UPROPERTY(Transient)
 	TMap<FName, ULevelStreamingDynamic*> LoadedLevels;
+	TMap<FName, TWeakObjectPtr<USceneComponent>> DungeonEntryPoints;
 	TSet<FName> UnloadingLevels;
 	bool bMapConfigLoadComplete = false;
 	bool bMapConfigLoadSucceeded = false;
@@ -56,6 +59,9 @@ public:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
 	bool GetMapStartPoint(const FName& MapId, FVector& Location, FRotator& Rotation) const;
+	void RegisterDungeonEntryPoint(FName MapId, USceneComponent* EntryPoint);
+	void UnregisterDungeonEntryPoint(FName MapId, const USceneComponent* EntryPoint);
+	bool GetDungeonReconnectPoint(FName MapId, FTransform& OutTransform) const;
 	bool LoadMap(const FName& MapId);
 	void CheckLevelLoad(const FName& MapId, TFunction<void(bool bSuccess)> OnFinished);
 	void CheckLevelUnload(const FName& MapId, TFunction<void(bool bSuccess)> OnFinished);
@@ -65,5 +71,5 @@ public:
 	bool UnLoadMap(const FName& MapId);
 	/** 客户端卸载最终失败时取消后台重试，并把仍受追踪的关卡恢复为加载可见状态。 */
 	bool RestoreMapAfterFailedUnload(const FName& MapId);
-	void Server_TryUnloadMap(const FName& MapId);
+	void Server_TryUnloadMap(const FName& MapId, const APlayerController* IgnoredController = nullptr);
 };
