@@ -209,6 +209,27 @@ bool UTreasureChestComponent::Server_TakeItem(ARobotPlayerState* Picker, const i
 	return false;
 }
 
+bool UTreasureChestComponent::Server_TakeRewardItem(ARobotPlayerState* Picker, const int32 Slot, const int64 Count,
+	const TFunction<void(bool)>& Callback)
+{
+	if (!HasAuthority() || !Server_IsInitialized() || !IsValid(Picker) || !Picker->HasAuthority()
+		|| Slot < 0 || Count <= 0)
+	{
+		return false;
+	}
+	const FUniqueNetIdRepl PickerUserId = Picker->GetUniqueId();
+	const UServerSubsystem* ServerSubsystem = GetWorld()->GetGameInstance()->GetSubsystem<UServerSubsystem>();
+	if (!PickerUserId.IsValid() || !ServerSubsystem || !ServerSubsystem->IsPlayerReady(PickerUserId))
+	{
+		return false;
+	}
+	if (UTreasureChestSubsystem* Subsystem = GetWorld()->GetGameInstance()->GetSubsystem<UTreasureChestSubsystem>())
+	{
+		return Subsystem->Server_TakeItem(this, Picker, Slot, Count, false, true, Callback);
+	}
+	return false;
+}
+
 bool UTreasureChestComponent::Server_PutItem(ARobotPlayerState* Picker, const int32 InventorySlot,
 	const int32 StorageSlot, const int64 Count)
 {

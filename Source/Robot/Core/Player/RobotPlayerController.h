@@ -21,13 +21,53 @@ class ARobotPlayerState;
 class UWorldMembershipComponent;
 class UWorldChatComponent;
 class UBankNPCInteractionComponent;
+class UTreasureChestComponent;
+class UBaseStorageComponent;
+class ARobotPlayerController;
+
+struct FTreasureChestRewardReadEntry
+{
+	int32 Slot = INDEX_NONE;
+	int64 Count = 0;
+	FString ItemId;
+	float DurationSeconds = 0.0f;
+};
+
+struct FTreasureChestRewardReadSession
+{
+	int32 RequestId = INDEX_NONE;
+	TWeakObjectPtr<ARobotPlayerController> OwnerController;
+	TWeakObjectPtr<UTreasureChestComponent> TreasureChest;
+	TWeakObjectPtr<UBaseStorageComponent> GarbagePileStorage;
+	TWeakObjectPtr<ARobotPlayerState> Picker;
+	bool bGarbagePileRewardRead = false;
+	TArray<FTreasureChestRewardReadEntry> Entries;
+	int32 CurrentIndex = INDEX_NONE;
+	float CurrentDurationSeconds = 0.0f;
+	float ElapsedSeconds = 0.0f;
+	int32 TransferIndex = 0;
+	bool bTransferInProgress = false;
+	FString ContainerLockKey;
+	FTimerHandle TimerHandle;
+};
+
+UENUM(BlueprintType)
+enum class ERobotTreasureChestRewardReadState : uint8
+{
+	Started,
+	ItemCompleted,
+	Finished,
+	Cancelled,
+	Failed
+};
 
 UENUM(BlueprintType)
 enum class ERobotContainerOperation : uint8
 {
 	Open,
 	Take,
-	Put
+	Put,
+	CancelRead
 };
 
 UENUM(BlueprintType)
@@ -61,6 +101,15 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_SixParams(FOnRobotContainerRequestResult,
 	AActor*, ContainerActor,
 	int32, Slot,
 	int64, Count);
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_SevenParams(FOnRobotTreasureChestRewardReadState,
+	int32, RequestId,
+	ERobotTreasureChestRewardReadState, State,
+	AActor*, TreasureChestActor,
+	int32, Slot,
+	const FString&, ItemId,
+	float, DurationSeconds,
+	int32, RemainingCount);
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_SevenParams(FOnRobotCraftingRequestResult,
 	int32, RequestId,
@@ -134,6 +183,7 @@ class ROBOT_API ARobotPlayerController : public AModularPlayerController
 public:
 	virtual void PostInitializeComponents() override;
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	/** 只返回本 Controller 对应的 PlayerState；复制尚未完成时可能为空。 */
 	UFUNCTION(BlueprintPure, Category="Robot|Player")
 	ARobotPlayerState* GetRobotPlayerState() const;
@@ -174,6 +224,9 @@ public:
 	/** 在服务器校验并执行 Req_PutTreasureChestItem 请求。 */
 	UFUNCTION(BlueprintCallable, Category="TreasureChest|Request")
 	bool Req_PutTreasureChestItem(AActor* TreasureChestActor, int32 InventorySlot, int32 ChestSlot, int64 Count);
+	/** 主动取消当前宝箱、副本容器或垃圾堆奖励读取；死亡也会自动取消且无需调用此接口。 */
+	UFUNCTION(BlueprintCallable, Category="TreasureChest|Request")
+	bool Req_CancelTreasureChestRewardRead();
 	/** 建筑合成子功能请求；所有玩家按距离和服务器状态使用，不要求建筑所有权。 */
 	UFUNCTION(BlueprintCallable, Category="Crafting|Request")
 	bool Req_StartCrafting(AActor* BuildingActor, const FString& RecipeId);
@@ -273,6 +326,9 @@ public:
 	/** OnContainerRequestResult 事件委托。 */
 	UPROPERTY(BlueprintAssignable, Category="Container|Request")
 	FOnRobotContainerRequestResult OnContainerRequestResult;
+	/** 宝箱、副本容器和垃圾堆奖励逐件读取的开始、完成、结束与取消事件。 */
+	UPROPERTY(BlueprintAssignable, Category="TreasureChest|Request")
+	FOnRobotTreasureChestRewardReadState OnTreasureChestRewardReadState;
 	/** OnCraftingRequestResult 事件委托。 */
 	UPROPERTY(BlueprintAssignable, Category="Crafting|Request")
 	FOnRobotCraftingRequestResult OnCraftingRequestResult;
@@ -377,6 +433,8 @@ private:
 	UFUNCTION(Server, Reliable)
 	void Req_PutTreasureChestItemOnServer(AActor* TreasureChestActor, int32 InventorySlot, int32 ChestSlot, int64 Count, int32 RequestId);
 	UFUNCTION(Server, Reliable)
+	void Req_CancelTreasureChestRewardReadOnServer(int32 RequestId);
+	UFUNCTION(Server, Reliable)
 	void Req_StartCraftingOnServer(AActor* BuildingActor, const FString& RecipeId, int32 RequestId);
 	UFUNCTION(Server, Reliable)
 	void Req_CancelCraftingOnServer(AActor* BuildingActor, int32 RequestId);
@@ -455,6 +513,10 @@ private:
 	void Client_ContainerRequestResult(int32 RequestId, ERobotContainerOperation Operation,
 		ERobotContainerRequestResult Result, AActor* ContainerActor, int32 Slot, int64 Count);
 	UFUNCTION(Client, Reliable)
+	void Client_TreasureChestRewardReadState(int32 RequestId, ERobotTreasureChestRewardReadState State,
+		AActor* TreasureChestActor, int32 Slot, const FString& ItemId,
+		float DurationSeconds, int32 RemainingCount);
+	UFUNCTION(Client, Reliable)
 	void Client_CraftingRequestResult(int32 RequestId, ERobotCraftingOperation Operation,
 		ERobotContainerRequestResult Result, AActor* BuildingActor, const FString& RecipeId, int32 Slot, int64 Count);
 	/** 向客户端返回图纸学习或查询结果。 */
@@ -475,6 +537,20 @@ private:
 	void Client_MiningOperationResult(bool bSucceeded, FName MineralType, int64 ItemCount);
 	UFUNCTION(Client, Reliable)
 	void Client_PlantingOperationResult(EPlantingOperationResult Result, const FString& ItemId, int64 ItemCount);
+
+	void StartTreasureChestRewardRead(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker, int32 RequestId);
+	void StartGarbagePileRewardRead(UBaseStorageComponent* Storage, ARobotPlayerState* Picker, int32 RequestId);
+	void CancelExistingRewardReads();
+	void HandleTreasureChestRewardReadStep(int32 RequestId);
+	void FinishTreasureChestRewardRead(int32 RequestId);
+	void TransferNextTreasureChestReward(int32 RequestId);
+	void StopTreasureChestRewardRead(int32 RequestId, ERobotTreasureChestRewardReadState EndState,
+		bool bBroadcastEndState, bool bUnlockChest);
+	bool IsTreasureChestRewardReadOwnerDead(const FTreasureChestRewardReadSession& Session) const;
+	void BroadcastTreasureChestRewardReadState(const FTreasureChestRewardReadSession& Session,
+		ERobotTreasureChestRewardReadState State, int32 Slot, const FString& ItemId,
+		float DurationSeconds, int32 RemainingCount);
+	TMap<int32, FTreasureChestRewardReadSession> ActiveTreasureChestRewardReads;
 
 	int32 NextContainerRequestId = 1;
 	int32 AllocateContainerRequestId();

@@ -94,27 +94,59 @@ public:
 		return false;
 	}
 
-	bool GetRareConfigByItemId(const FString& ItemId, FRareConfig& RareConfig) const
+	bool GetRareConfigByRareValue(const int32 RareValue, FRareConfig& RareConfig) const
 	{
 		if (!Rare)
 		{
 			UE_LOG(LogTemp, Error, TEXT("ItemConfigDataAsset: Rare data table is null"));
 			return false;
 		}
-		if (const auto Cfg = Rare->FindRow<FRareConfig>(FName(ItemId), "GetRareConfigByItemId"))
+		if (const FRareConfig* Cfg = Rare->FindRow<FRareConfig>(
+			FName(FString::FromInt(RareValue)), "GetRareConfigByRareValue", false))
 		{
 			RareConfig = *Cfg;
 			return true;
 		}
-		UE_LOG(LogTemp, Error, TEXT("ItemConfigDataAsset::GetRareConfigByItemId: ItemId %s not found"), *ItemId);
+		for (const FName RowName : Rare->GetRowNames())
+		{
+			if (const FRareConfig* Cfg = Rare->FindRow<FRareConfig>(RowName, "GetRareConfigByRareValue", false);
+				Cfg && Cfg->Value == RareValue)
+			{
+				RareConfig = *Cfg;
+				return true;
+			}
+		}
+		UE_LOG(LogTemp, Error, TEXT("ItemConfigDataAsset::GetRareConfigByRareValue: Rare %d not found"), RareValue);
 		return false;
+	}
+
+	bool GetRareConfigByItemId(const FString& ItemId, FRareConfig& RareConfig) const
+	{
+		FItemConfig ItemConfig;
+		return GetItemConfigByItemId(ItemId, ItemConfig)
+			&& GetRareConfigByRareValue(ItemConfig.Rare, RareConfig);
 	}
 
 	bool GetItemConfigsByItemId(const FString& ItemId, FItemConfig& ItemConfig, FItemTypeConfig& ItemTypeConfig, FRareConfig& RareConfig) const
 	{
 		return GetItemConfigByItemId(ItemId, ItemConfig)
 			&& GetItemTypeConfigByType(ItemConfig.Type, ItemTypeConfig)
-			&& GetRareConfigByItemId(ItemId, RareConfig);
+			&& GetRareConfigByRareValue(ItemConfig.Rare, RareConfig);
+	}
+
+	float GetRewardReadSecondsByItemId(const FString& ItemId) const
+	{
+		FRareConfig RareConfig;
+		if (!GetRareConfigByItemId(ItemId, RareConfig))
+		{
+			return 0.0f;
+		}
+		if (!FMath::IsFinite(RareConfig.RewardReadSeconds) || RareConfig.RewardReadSeconds < 0.0f)
+		{
+			UE_LOG(LogTemp, Error, TEXT("ItemConfigDataAsset: ItemId %s has invalid RewardReadSeconds"), *ItemId);
+			return 0.0f;
+		}
+		return RareConfig.RewardReadSeconds;
 	}
 
 	void ForEachItemConfig(const TFunction<void(const FItemConfig& ItemConfig, const FItemTypeConfig& ItemTypeConfig, const FRareConfig& RareConfig)>& Handler) const
@@ -130,7 +162,7 @@ public:
 				FItemTypeConfig ItemTypeConfig;
 				const bool bItemType = GetItemTypeConfigByType(Cfg->Type, ItemTypeConfig);
 				FRareConfig RareConfig;
-				const bool bRare = GetRareConfigByItemId(Cfg->Id, RareConfig);
+				const bool bRare = GetRareConfigByRareValue(Cfg->Rare, RareConfig);
 				if (bItemType && bRare)
 				{
 					Handler(*Cfg, ItemTypeConfig, RareConfig);

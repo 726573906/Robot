@@ -181,6 +181,31 @@ bool UBaseStorageComponent::Server_TakeItem(ARobotPlayerState* Picker, const int
 	return false;
 }
 
+bool UBaseStorageComponent::Server_TakeRewardItem(ARobotPlayerState* Picker, const int32 Slot, const int64 Count,
+	const TFunction<void(bool)>& Callback)
+{
+	if (!HasAuthority() || !Server_IsInitialized() || !IsValid(Picker) || !Picker->HasAuthority()
+		|| Slot < 0 || Count <= 0)
+	{
+		return false;
+	}
+	if (AStorageActor* StorageActor = Cast<AStorageActor>(GetOwner()))
+	{
+		if (!StorageActor->CanTakeStorageItem(this, Picker, Slot, Count)) return false;
+	}
+	const FUniqueNetIdRepl PickerUserId = Picker->GetUniqueId();
+	UServerSubsystem* ServerSubsystem = GetWorld()->GetGameInstance()->GetSubsystem<UServerSubsystem>();
+	if (!PickerUserId.IsValid() || !ServerSubsystem || !ServerSubsystem->IsPlayerReady(PickerUserId))
+	{
+		return false;
+	}
+	if (UPlayerStateSubsystem* PlayerStateSubsystem = GetWorld()->GetGameInstance()->GetSubsystem<UPlayerStateSubsystem>())
+	{
+		return PlayerStateSubsystem->Server_CommitStorageTakeForRewardRead(this, Picker, Slot, Count, Callback);
+	}
+	return false;
+}
+
 bool UBaseStorageComponent::Server_Open(ARobotPlayerState* Picker)
 {
 	if (!HasAuthority() || !Server_IsInitialized() || !IsValid(Picker)

@@ -71,6 +71,9 @@ public:
 
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="TreasureChest")
 	virtual bool Server_TakeItem(ARobotPlayerState* Picker, int32 Slot, int64 Count);
+	/** 自动逐件读条完成后使用；交互距离已在开箱时校验，读条途中移动不再打断。 */
+	virtual bool Server_TakeRewardItem(ARobotPlayerState* Picker, int32 Slot, int64 Count,
+		const TFunction<void(bool)>& Callback = TFunction<void(bool)>());
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="TreasureChest")
 	virtual bool Server_PutItem(ARobotPlayerState* Picker, int32 InventorySlot, int32 StorageSlot, int64 Count);
 

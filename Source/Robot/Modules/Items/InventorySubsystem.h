@@ -78,6 +78,7 @@ public:
 	bool HasAppliedStorageTransfer(const FUniqueNetIdRepl& UserId, const FString& TransferId);
 
 	bool GetItemConfigsByItemId(const FString& ItemId, FItemConfig& ItemConfig, FItemTypeConfig& ItemTypeConfig, FRareConfig& RareConfig);
+	float GetRewardReadSecondsByItemId(const FString& ItemId);
 protected:
 	virtual FString GetSlotName() const override;
 	virtual TSubclassOf<UBaseSaveGame> GetSaveGameClass() override;

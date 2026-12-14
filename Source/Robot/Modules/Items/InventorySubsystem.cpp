@@ -112,6 +112,15 @@ bool UInventorySubsystem::GetItemConfigsByItemId(const FString& ItemId, FItemCon
 	return false;
 }
 
+float UInventorySubsystem::GetRewardReadSecondsByItemId(const FString& ItemId)
+{
+	if (const UItemConfigDataAsset* ItemDataAsset = GetItemConfigDataAsset())
+	{
+		return ItemDataAsset->GetRewardReadSecondsByItemId(ItemId);
+	}
+	return 0.0f;
+}
+
 FString UInventorySubsystem::GetSlotName() const
 {
 	return RobotSaveGameTags::GetTagString(RobotSaveGameTags::SaveGame_Player_Item);

@@ -53,6 +53,19 @@ bool UDungeonContainerComponent::Server_TakeItem(ARobotPlayerState* Picker, cons
 	return Super::Server_TakeItem(Picker, Slot, Count);
 }
 
+bool UDungeonContainerComponent::Server_TakeRewardItem(ARobotPlayerState* Picker, const int32 Slot, const int64 Count,
+	const TFunction<void(bool)>& Callback)
+{
+	if (!HasAuthority() || !IsValid(Picker) || !Picker->HasAuthority()) return false;
+	UGameInstance* GameInstance = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+	if (UDungeonContainerSubsystem* Subsystem = GameInstance
+		? GameInstance->GetSubsystem<UDungeonContainerSubsystem>() : nullptr)
+	{
+		if (!Subsystem->Server_PrepareContainer(this)) return false;
+	}
+	return Super::Server_TakeRewardItem(Picker, Slot, Count, Callback);
+}
+
 bool UDungeonContainerComponent::Server_PutItem(ARobotPlayerState* Picker, const int32 InventorySlot,
 	const int32 StorageSlot, const int64 Count)
 {
