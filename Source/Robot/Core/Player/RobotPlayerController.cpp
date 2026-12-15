@@ -1108,7 +1108,7 @@ void ARobotPlayerController::Req_CancelTreasureChestRewardReadOnServer_Implement
 	for (const TPair<int32, FTreasureChestRewardReadSession>& Pair : ActiveTreasureChestRewardReads)
 	{
 		const FTreasureChestRewardReadSession& Session = Pair.Value;
-		if (Session.OwnerController.Get() != this || Session.bTransferInProgress)
+		if (Session.OwnerController.Get() != this)
 		{
 			continue;
 		}
@@ -1139,7 +1139,9 @@ bool ARobotPlayerController::StartTreasureChestRewardRead(UTreasureChestComponen
 	UTreasureChestSubsystem* ChestSubsystem = GameInstance
 		? GameInstance->GetSubsystem<UTreasureChestSubsystem>() : nullptr;
 	if (!HasAuthority() || !World || !IsValid(TreasureChest) || !IsValid(Picker) || !ChestSubsystem
-		|| !TreasureChest->Server_IsInitialized())
+		|| !CanPerformGameplayActions() || !Picker->CanPerformGameplayActions()
+		|| !TreasureChest->Server_IsInitialized()
+		|| !TreasureChest->Server_IsWithinAccessRange(Picker->GetPawn()))
 	{
 		return false;
 	}
@@ -1179,6 +1181,8 @@ bool ARobotPlayerController::StartTreasureChestRewardRead(UTreasureChestComponen
 	}
 	if (Session.Entries.IsEmpty())
 	{
+		BroadcastTreasureChestRewardReadState(Session,
+			ERobotTreasureChestRewardReadState::Finished, INDEX_NONE, FString(), 0.0f, 0);
 		ChestSubsystem->EndRewardReadLock(ChestId);
 		return true;
 	}
@@ -1207,7 +1211,8 @@ bool ARobotPlayerController::StartGarbagePileRewardRead(UBaseStorageComponent* S
 	UInventorySubsystem* InventorySubsystem = GameInstance
 		? GameInstance->GetSubsystem<UInventorySubsystem>() : nullptr;
 	if (!HasAuthority() || !World || !IsValid(Storage) || !IsValid(Picker) || !StorageSubsystem
-		|| !InventorySubsystem || !Storage->Server_IsInitialized()
+		|| !InventorySubsystem || !CanPerformGameplayActions() || !Picker->CanPerformGameplayActions()
+		|| !Storage->Server_IsInitialized() || !Storage->Server_IsWithinAccessRange(Picker->GetPawn())
 		|| !IsValid(Storage->GetOwner()) || !Storage->GetOwner()->IsA<AGarbagePileBuilding>())
 	{
 		return false;
@@ -1247,6 +1252,8 @@ bool ARobotPlayerController::StartGarbagePileRewardRead(UBaseStorageComponent* S
 	}
 	if (Session.Entries.IsEmpty())
 	{
+		BroadcastTreasureChestRewardReadState(Session,
+			ERobotTreasureChestRewardReadState::Finished, INDEX_NONE, FString(), 0.0f, 0);
 		StorageSubsystem->EndRewardReadLock(Storage);
 		return true;
 	}
@@ -1373,70 +1380,30 @@ void ARobotPlayerController::HandleTreasureChestRewardReadStep(const int32 Reque
 void ARobotPlayerController::FinishTreasureChestRewardRead(const int32 RequestId)
 {
 	FTreasureChestRewardReadSession* Session = ActiveTreasureChestRewardReads.Find(RequestId);
-	if (!Session || Session->OwnerController.Get() != this)
+	if (!Session || Session->OwnerController.Get() != this || !Session->Picker.IsValid())
 	{
 		return;
 	}
-	if (UWorld* World = GetWorld())
+	UGameInstance* GameInstance = GetGameInstance();
+	bool bAuthorized = false;
+	if (Session->bGarbagePileRewardRead)
 	{
-		World->GetTimerManager().ClearTimer(Session->TimerHandle);
-	}
-	Session->bTransferInProgress = true;
-	Session->TransferIndex = 0;
-	TransferNextTreasureChestReward(RequestId);
-}
-
-void ARobotPlayerController::TransferNextTreasureChestReward(const int32 RequestId)
-{
-	FTreasureChestRewardReadSession* Session = ActiveTreasureChestRewardReads.Find(RequestId);
-	if (!Session || Session->OwnerController.Get() != this || !Session->bTransferInProgress)
-	{
-		return;
-	}
-	if (!Session->Entries.IsValidIndex(Session->TransferIndex))
-	{
-		StopTreasureChestRewardRead(RequestId, ERobotTreasureChestRewardReadState::Finished, true, true);
-		return;
-	}
-	if (!Session->Picker.IsValid()
-		|| (Session->bGarbagePileRewardRead && !Session->GarbagePileStorage.IsValid())
-		|| (!Session->bGarbagePileRewardRead && !Session->TreasureChest.IsValid()))
-	{
-		StopTreasureChestRewardRead(RequestId, ERobotTreasureChestRewardReadState::Failed, true, true);
-		return;
-	}
-
-	const FTreasureChestRewardReadEntry Entry = Session->Entries[Session->TransferIndex];
-	TWeakObjectPtr<ARobotPlayerController> WeakThis(this);
-	const TFunction<void(bool)> Completion = [WeakThis, RequestId](const bool bTransferred)
-	{
-		ARobotPlayerController* Controller = WeakThis.Get();
-		if (!Controller)
+		if (UPlayerStateSubsystem* StorageSubsystem = GameInstance
+			? GameInstance->GetSubsystem<UPlayerStateSubsystem>() : nullptr)
 		{
-			return;
+			bAuthorized = StorageSubsystem->CompleteRewardRead(
+				Session->GarbagePileStorage.Get(), Session->Picker->GetUniqueId());
 		}
-		FTreasureChestRewardReadSession* CurrentSession =
-			Controller->ActiveTreasureChestRewardReads.Find(RequestId);
-		if (!CurrentSession || !CurrentSession->bTransferInProgress)
-		{
-			return;
-		}
-		if (!bTransferred)
-		{
-			Controller->StopTreasureChestRewardRead(
-				RequestId, ERobotTreasureChestRewardReadState::Failed, true, true);
-			return;
-		}
-		++CurrentSession->TransferIndex;
-		Controller->TransferNextTreasureChestReward(RequestId);
-	};
-	const bool bStarted = Session->bGarbagePileRewardRead
-		? Session->GarbagePileStorage->Server_TakeRewardItem(Session->Picker.Get(), Entry.Slot, Entry.Count, Completion)
-		: Session->TreasureChest->Server_TakeRewardItem(Session->Picker.Get(), Entry.Slot, Entry.Count, Completion);
-	if (!bStarted)
-	{
-		StopTreasureChestRewardRead(RequestId, ERobotTreasureChestRewardReadState::Failed, true, true);
 	}
+	else if (UTreasureChestSubsystem* ChestSubsystem = GameInstance
+		? GameInstance->GetSubsystem<UTreasureChestSubsystem>() : nullptr)
+	{
+		bAuthorized = ChestSubsystem->CompleteRewardRead(
+			Session->ContainerLockKey, Session->Picker->GetUniqueId());
+	}
+	StopTreasureChestRewardRead(RequestId,
+		bAuthorized ? ERobotTreasureChestRewardReadState::Finished
+		: ERobotTreasureChestRewardReadState::Failed, true, true);
 }
 
 void ARobotPlayerController::StopTreasureChestRewardRead(const int32 RequestId,

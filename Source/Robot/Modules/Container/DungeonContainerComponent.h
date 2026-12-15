@@ -15,8 +15,6 @@ public:
 	virtual bool Server_OpenForRewardRead(ARobotPlayerState* Picker,
 		const TFunction<void(bool)>& Callback) override;
 	virtual bool Server_TakeItem(ARobotPlayerState* Picker, int32 Slot, int64 Count) override;
-	virtual bool Server_TakeRewardItem(ARobotPlayerState* Picker, int32 Slot, int64 Count,
-		const TFunction<void(bool)>& Callback = TFunction<void(bool)>()) override;
 	virtual bool Server_PutItem(ARobotPlayerState* Picker, int32 InventorySlot, int32 StorageSlot, int64 Count) override;
 
 protected:

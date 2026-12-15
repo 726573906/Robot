@@ -47,9 +47,6 @@ public:
 	const FString& Server_GetBuildingUniqueId() const { return StorageBuildingUniqueId; }
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Storage")
 	virtual bool Server_TakeItem(ARobotPlayerState* Picker, int32 Slot, int64 Count);
-	/** 自动逐件读条完成后使用；交互距离已在开箱时校验，读条途中移动不再打断。 */
-	bool Server_TakeRewardItem(ARobotPlayerState* Picker, int32 Slot, int64 Count,
-		const TFunction<void(bool)>& Callback = TFunction<void(bool)>());
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Storage")
 	virtual bool Server_Open(ARobotPlayerState* Picker);
 	virtual bool Server_OpenForRewardRead(ARobotPlayerState* Picker,

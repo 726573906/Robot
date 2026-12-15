@@ -45,8 +45,6 @@ struct FTreasureChestRewardReadSession
 	int32 CurrentIndex = INDEX_NONE;
 	float CurrentDurationSeconds = 0.0f;
 	float ElapsedSeconds = 0.0f;
-	int32 TransferIndex = 0;
-	bool bTransferInProgress = false;
 	FString ContainerLockKey;
 	FTimerHandle TimerHandle;
 };
@@ -544,7 +542,6 @@ private:
 	void CancelExistingRewardReads();
 	void HandleTreasureChestRewardReadStep(int32 RequestId);
 	void FinishTreasureChestRewardRead(int32 RequestId);
-	void TransferNextTreasureChestReward(int32 RequestId);
 	void StopTreasureChestRewardRead(int32 RequestId, ERobotTreasureChestRewardReadState EndState,
 		bool bBroadcastEndState, bool bUnlockChest);
 	bool IsTreasureChestRewardReadOwnerDead(const FTreasureChestRewardReadSession& Session) const;

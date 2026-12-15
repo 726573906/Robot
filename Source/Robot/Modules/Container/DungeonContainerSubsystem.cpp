@@ -284,6 +284,7 @@ bool UDungeonContainerSubsystem::Server_PrepareContainer(UDungeonContainerCompon
 	}
 	UTreasureChestSubsystem* Chests = GetGameInstance()->GetSubsystem<UTreasureChestSubsystem>();
 	if (!Chests) return false;
+	if (Chests->IsRewardReadLocked(Container->GetTreasureChestId())) return false;
 	FTreasureChestData Existing;
 	const bool bHasExisting = Chests->GetChestData(Container->GetTreasureChestId(), Existing);
 	const bool bNeedsRefresh = !bHasExisting || State->PendingContainerIds.Contains(Container->GetTreasureChestId());

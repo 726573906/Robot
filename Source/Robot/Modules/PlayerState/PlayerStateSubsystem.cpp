@@ -77,6 +77,7 @@ void UPlayerStateSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 void UPlayerStateSubsystem::Deinitialize()
 {
 	RewardReadLockedStorageKeys.Empty();
+	RewardReadAuthorizedStorageUsers.Empty();
 	Super::Deinitialize();
 }
 
@@ -391,23 +392,41 @@ void UPlayerStateSubsystem::Server_PlayerStorage(const FTransform& StorageTransf
 bool UPlayerStateSubsystem::Server_CommitStorageTake(UBaseStorageComponent* StorageComponent,
 	ARobotPlayerState* Picker, const int32 Slot, const int64 Count)
 {
-	return Server_CommitStorageTakeInternal(StorageComponent, Picker, Slot, Count, true, false);
-}
-
-bool UPlayerStateSubsystem::Server_CommitStorageTakeForRewardRead(UBaseStorageComponent* StorageComponent,
-	ARobotPlayerState* Picker, const int32 Slot, const int64 Count, const FRobotWriteSaveCallback& Callback)
-{
-	return Server_CommitStorageTakeInternal(StorageComponent, Picker, Slot, Count, false, true, Callback);
+	return Server_CommitStorageTakeInternal(StorageComponent, Picker, Slot, Count);
 }
 
 bool UPlayerStateSubsystem::BeginRewardReadLock(UBaseStorageComponent* StorageComponent)
 {
 	const FString LockKey = GetRewardReadLockKey(StorageComponent);
-	if (LockKey.IsEmpty() || RewardReadLockedStorageKeys.Contains(LockKey))
+	const FUniqueNetIdRepl StorageSaveId = IsValid(StorageComponent)
+		? StorageComponent->Server_GetStorageSaveId() : FUniqueNetIdRepl();
+	const UDeathDropSaveGame* SaveGame = GetSaveGame<UDeathDropSaveGame>(StorageSaveId);
+	FStorageTransferJournal PendingTransfer;
+	if (LockKey.IsEmpty() || RewardReadLockedStorageKeys.Contains(LockKey)
+		|| CommittingStorageKeys.Contains(LockKey) || !SaveGame
+		|| SaveGame->GetPendingTransfer(StorageComponent->GetID(), PendingTransfer))
 	{
 		return false;
 	}
+	RewardReadAuthorizedStorageUsers.Remove(LockKey);
 	RewardReadLockedStorageKeys.Add(LockKey);
+	return true;
+}
+
+bool UPlayerStateSubsystem::CompleteRewardRead(UBaseStorageComponent* StorageComponent,
+	const FUniqueNetIdRepl& UserId)
+{
+	const FString LockKey = GetRewardReadLockKey(StorageComponent);
+	if (LockKey.IsEmpty() || !UserId.IsValid() || !RewardReadLockedStorageKeys.Contains(LockKey))
+	{
+		return false;
+	}
+	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
+	if (UserKey.IsEmpty())
+	{
+		return false;
+	}
+	RewardReadAuthorizedStorageUsers.Add(LockKey, UserKey);
 	return true;
 }
 
@@ -440,13 +459,12 @@ FString UPlayerStateSubsystem::GetRewardReadLockKey(const UBaseStorageComponent*
 }
 
 bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageComponent* StorageComponent,
-	ARobotPlayerState* Picker, const int32 Slot, const int64 Count, const bool bRequireAccessRange,
-	const bool bBypassRewardReadLock, const FRobotWriteSaveCallback& Callback)
+	ARobotPlayerState* Picker, const int32 Slot, const int64 Count)
 {
 	if (!IsValid(StorageComponent) || !IsValid(Picker) || !Picker->HasAuthority() || Slot < 0 || Count <= 0
 		|| !StorageComponent->Server_IsInitialized()
-		|| (bRequireAccessRange && !StorageComponent->Server_IsWithinAccessRange(Picker->GetPawn()))
-		|| (!bBypassRewardReadLock && IsRewardReadLocked(StorageComponent)))
+		|| !StorageComponent->Server_IsWithinAccessRange(Picker->GetPawn())
+		|| IsRewardReadLocked(StorageComponent))
 	{
 		return false;
 	}
@@ -483,6 +501,14 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 	if (SourceStorage.bPendingDeathInventoryCommit || SourceStorage.bPendingDeathTalentFinalize)
 	{
 		return false;
+	}
+	if (!SourceStorage.GarbagePileId.IsEmpty())
+	{
+		const FString* AuthorizedUser = RewardReadAuthorizedStorageUsers.Find(RuntimeKey);
+		if (!AuthorizedUser || !RobotPlayerIdentity::MatchesStoredKey(*AuthorizedUser, PickerUserId))
+		{
+			return false;
+		}
 	}
 	const FItemData* SourceItem = SourceStorage.ItemDatas.FindByPredicate([Slot](const FItemData& Item)
 	{
@@ -523,7 +549,7 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 	TWeakObjectPtr<UPlayerStateSubsystem> WeakThis(this);
 	TWeakObjectPtr<UBaseStorageComponent> WeakStorage(StorageComponent);
 	Server_SaveSaveGame(StorageSaveId, SourceSave,
-		[WeakThis, WeakStorage, StorageSaveId, Journal, Callback](const bool bJournalSaved)
+		[WeakThis, WeakStorage, StorageSaveId, Journal](const bool bJournalSaved)
 		{
 			UPlayerStateSubsystem* Subsystem = WeakThis.Get();
 			if (!Subsystem)
@@ -539,7 +565,6 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 				}
 				Subsystem->DiscardedStorageRuntimeKeys.Remove(
 					Subsystem->GetStorageRuntimeKey(StorageSaveId, Journal.StorageId));
-				if (Callback) Callback(false);
 				return;
 			}
 			FStorageTransferJournal CurrentJournal;
@@ -549,7 +574,6 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 				// 箱子可能在日志保存期间被攻击摧毁；来源日志已删除时不得再把已销毁箱子的道具发给玩家。
 				Subsystem->DiscardedStorageRuntimeKeys.Remove(
 					Subsystem->GetStorageRuntimeKey(StorageSaveId, Journal.StorageId));
-				if (Callback) Callback(false);
 				return;
 			}
 
@@ -558,7 +582,6 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 			{
 				CurrentSourceSave->CancelPendingTransfer(Journal.StorageId, Journal.TransferId);
 				Subsystem->Server_SaveSaveGame(StorageSaveId, CurrentSourceSave, FRobotWriteSaveCallback());
-				if (Callback) Callback(false);
 				return;
 			}
 			FItemData TransferItem;
@@ -568,7 +591,7 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 			TransferItem.Value = Journal.Value;
 			TransferItem.AttributeValues = Journal.AttributeValues;
 			Inventory->ApplyStorageTransfer(Journal.RecipientUserId, Journal.TransferId, Journal.TargetSlot, TransferItem,
-				[WeakThis, WeakStorage, StorageSaveId, Journal, TransferItem, Callback](const bool bInventorySaved)
+				[WeakThis, WeakStorage, StorageSaveId, Journal, TransferItem](const bool bInventorySaved)
 				{
 					UPlayerStateSubsystem* InnerSubsystem = WeakThis.Get();
 					if (!InnerSubsystem)
@@ -577,7 +600,7 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 					}
 					if (bInventorySaved)
 					{
-						InnerSubsystem->FinishStorageTransfer(StorageSaveId, WeakStorage.Get(), Journal, Callback);
+						InnerSubsystem->FinishStorageTransfer(StorageSaveId, WeakStorage.Get(), Journal);
 						return;
 					}
 					// 本地和云端均未确认写入时立即撤销运行时背包变更并解除来源容器锁。
@@ -594,7 +617,6 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 						UE_LOG(LogTemp, Error,
 							TEXT("容器转移保存失败且运行时背包无法回滚，保留来源事务锁等待恢复。TransferId=%s"),
 							*Journal.TransferId);
-						if (Callback) Callback(false);
 						return;
 					}
 					if (UDeathDropSaveGame* CurrentSourceSave = InnerSubsystem->GetSaveGame<UDeathDropSaveGame>(StorageSaveId))
@@ -609,7 +631,6 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 					}
 					InnerSubsystem->DiscardedStorageRuntimeKeys.Remove(
 						InnerSubsystem->GetStorageRuntimeKey(StorageSaveId, Journal.StorageId));
-					if (Callback) Callback(false);
 				});
 		});
 	return true;
@@ -934,6 +955,10 @@ bool UPlayerStateSubsystem::Server_UpdateBuildingStorage(UBaseStorageComponent* 
 			}
 			Subsystem->DeathDropMap.Add(RuntimeKey, Updated);
 			SyncStorageComponents(Subsystem->GetWorld(), WorldSaveId, Updated);
+			if (!Updated.GarbagePileId.IsEmpty())
+			{
+				Subsystem->RewardReadAuthorizedStorageUsers.Remove(RuntimeKey);
+			}
 			if (Callback) Callback(true);
 		});
 	return true;
@@ -1118,6 +1143,7 @@ bool UPlayerStateSubsystem::Server_RemoveBuildingStorage(const FString& Building
 	}
 	DeathDropMap.Remove(RuntimeKey);
 	StorageActors.Remove(RuntimeKey);
+	RewardReadAuthorizedStorageUsers.Remove(RuntimeKey);
 	Server_SaveSaveGame(WorldSaveId, SaveGame,
 		[BuildingUniqueId](const bool bSaved)
 		{
@@ -1588,13 +1614,11 @@ void UPlayerStateSubsystem::RecoverPendingDeathDropCreationSources(const FUnique
 }
 
 void UPlayerStateSubsystem::FinishStorageTransfer(const FUniqueNetIdRepl& StorageSaveId,
-	UBaseStorageComponent* StorageComponent, const FStorageTransferJournal& Journal,
-	const FRobotWriteSaveCallback& Callback)
+	UBaseStorageComponent* StorageComponent, const FStorageTransferJournal& Journal)
 {
 	const FString RuntimeKey = GetStorageRuntimeKey(StorageSaveId, Journal.StorageId);
 	if (CommittingStorageKeys.Contains(RuntimeKey))
 	{
-		if (Callback) Callback(false);
 		return;
 	}
 	UDeathDropSaveGame* SourceSave = GetSaveGame<UDeathDropSaveGame>(StorageSaveId);
@@ -1608,17 +1632,13 @@ void UPlayerStateSubsystem::FinishStorageTransfer(const FUniqueNetIdRepl& Storag
 				Inventory->FinalizeStorageTransfer(Journal.RecipientUserId, Journal.TransferId);
 			}
 			DiscardedStorageRuntimeKeys.Remove(RuntimeKey);
-			if (Callback) Callback(true);
-			return;
 		}
-		if (Callback) Callback(false);
 		return;
 	}
 	FStorageItemDatas UpdatedStorage;
 	bool bStorageRemoved = false;
 	if (!SourceSave->CommitPendingTransfer(Journal.StorageId, Journal.TransferId, UpdatedStorage, bStorageRemoved))
 	{
-		if (Callback) Callback(false);
 		return;
 	}
 	if (!bStorageRemoved && IsValid(StorageComponent))
@@ -1630,7 +1650,7 @@ void UPlayerStateSubsystem::FinishStorageTransfer(const FUniqueNetIdRepl& Storag
 	TWeakObjectPtr<UPlayerStateSubsystem> WeakThis(this);
 	TWeakObjectPtr<UBaseStorageComponent> WeakStorage(StorageComponent);
 	Server_SaveSaveGame(StorageSaveId, SourceSave,
-		[WeakThis, WeakStorage, StorageSaveId, RuntimeKey, OriginalStorage, UpdatedStorage, bStorageRemoved, Journal, Callback]
+		[WeakThis, WeakStorage, StorageSaveId, RuntimeKey, OriginalStorage, UpdatedStorage, bStorageRemoved, Journal]
 		(const bool bSourceSaved)
 	{
 		UPlayerStateSubsystem* Subsystem = WeakThis.Get();
@@ -1649,14 +1669,12 @@ void UPlayerStateSubsystem::FinishStorageTransfer(const FUniqueNetIdRepl& Storag
 					Inventory->FinalizeStorageTransfer(Journal.RecipientUserId, Journal.TransferId);
 				}
 				Subsystem->DiscardedStorageRuntimeKeys.Remove(RuntimeKey);
-				if (Callback) Callback(true);
 				return;
 			}
 			if (UDeathDropSaveGame* CurrentSource = Subsystem->GetSaveGame<UDeathDropSaveGame>(StorageSaveId))
 			{
 				CurrentSource->RestoreFailedCommit(OriginalStorage, Journal);
 			}
-			if (Callback) Callback(false);
 			return;
 		}
 
@@ -1693,8 +1711,11 @@ void UPlayerStateSubsystem::FinishStorageTransfer(const FUniqueNetIdRepl& Storag
 		{
 			Inventory->FinalizeStorageTransfer(Journal.RecipientUserId, Journal.TransferId);
 		}
+		if (bStorageRemoved || UpdatedStorage.ItemDatas.IsEmpty() || Journal.bDeposit)
+		{
+			Subsystem->RewardReadAuthorizedStorageUsers.Remove(RuntimeKey);
+		}
 		Subsystem->DiscardedStorageRuntimeKeys.Remove(RuntimeKey);
-		if (Callback) Callback(true);
 	});
 }
 

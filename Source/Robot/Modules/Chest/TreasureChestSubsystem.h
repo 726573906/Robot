@@ -31,12 +31,11 @@ public:
 	bool GetChestData(const FString& UniqueId, FTreasureChestData& OutData);
 	/** 删除动态尸体/容器的奖励存档；有进行中的事务时拒绝删除。 */
 	bool Server_RemoveChest(const FString& UniqueId);
-	bool Server_TakeItem(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker, int32 Slot, int64 Count,
-		bool bRequireAccessRange = true, bool bBypassRewardReadLock = false,
-		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
+	bool Server_TakeItem(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker, int32 Slot, int64 Count);
 	bool Server_OpenChest(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker,
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	bool BeginRewardReadLock(const FString& ChestId);
+	bool CompleteRewardRead(const FString& ChestId, const FUniqueNetIdRepl& UserId);
 	void EndRewardReadLock(const FString& ChestId);
 	bool IsRewardReadLocked(const FString& ChestId) const;
 	float GetRewardReadSecondsByItemId(const FString& ItemId);
@@ -59,8 +58,7 @@ private:
 
 	void InitializeChest(UTreasureChestComponent* TreasureChest);
 	void InitializeRegisteredChests();
-	void FinishTransfer(UTreasureChestComponent* TreasureChest, const FTreasureChestTransferJournal& Journal,
-		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
+	void FinishTransfer(UTreasureChestComponent* TreasureChest, const FTreasureChestTransferJournal& Journal);
 	void RecoverPendingTransfers();
 	void FinishOpen(UTreasureChestComponent* TreasureChest, const FTreasureChestOpenJournal& Journal,
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
@@ -77,6 +75,7 @@ private:
 	TMap<FString, FUniqueNetIdRepl> PendingLoadPlayers;
 	TSet<FString> CommittingChestIds;
 	TSet<FString> RewardReadLockedChestIds;
+	TMap<FString, FString> RewardReadAuthorizedUsers;
 	FTimerHandle PendingOpenRecoveryTimer;
 	bool bWorldLoadInProgress = false;
 	bool bWorldSaveReady = false;

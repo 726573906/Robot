@@ -36,11 +36,8 @@ public:
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Storage")
 	bool Server_CommitStorageTake(UBaseStorageComponent* StorageComponent, ARobotPlayerState* Picker,
 		int32 Slot, int64 Count);
-	/** 自动逐件读条完成后的取物；跳过距离复检和读条锁，复用原事务。 */
-	bool Server_CommitStorageTakeForRewardRead(UBaseStorageComponent* StorageComponent,
-		ARobotPlayerState* Picker, int32 Slot, int64 Count,
-		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	bool BeginRewardReadLock(UBaseStorageComponent* StorageComponent);
+	bool CompleteRewardRead(UBaseStorageComponent* StorageComponent, const FUniqueNetIdRepl& UserId);
 	void EndRewardReadLock(UBaseStorageComponent* StorageComponent);
 	void EndRewardReadLockByKey(const FString& LockKey);
 	bool IsRewardReadLocked(UBaseStorageComponent* StorageComponent) const;
@@ -91,8 +88,7 @@ protected:
 	void PersistStorageData(const FUniqueNetIdRepl& UserId, const FStorageItemDatas& ItemDatas, const FRobotWriteSaveCallback& Callback);
 	void Server_SpawnStorage(const FUniqueNetIdRepl& UserId, const FStorageItemDatas& ItemDatas);
 	bool Server_CommitStorageTakeInternal(UBaseStorageComponent* StorageComponent, ARobotPlayerState* Picker,
-		int32 Slot, int64 Count, bool bRequireAccessRange, bool bBypassRewardReadLock,
-		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
+		int32 Slot, int64 Count);
 	void FinishDeathDropCreation(const FUniqueNetIdRepl& WorldSaveId, int32 StorageId,
 		const TFunction<void(bool, bool)>& Callback =
 		TFunction<void(bool, bool)>());
@@ -104,8 +100,7 @@ protected:
 		const FString& RuntimeKey, const FStorageItemDatas& PendingData,
 		bool bInventoryLoaded, bool bMechanicalCoreLoaded);
 	void FinishStorageTransfer(const FUniqueNetIdRepl& StorageSaveId, UBaseStorageComponent* StorageComponent,
-		const FStorageTransferJournal& Journal,
-		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
+		const FStorageTransferJournal& Journal);
 	void RecoverPendingStorageTransfer(const FUniqueNetIdRepl& StorageSaveId);
 	FSoftClassPath GetStorageDropActor(const int32 Type);
 	int32 StorageActorID = 0;
@@ -119,6 +114,7 @@ protected:
 	TSet<FString> ActivatingDeathDropKeys;
 	TSet<FString> CommittingStorageKeys;
 	TSet<FString> RewardReadLockedStorageKeys;
+	TMap<FString, FString> RewardReadAuthorizedStorageUsers;
 	TSet<FString> PendingBuildingStorageIds;
 	TSet<FString> DiscardedStorageRuntimeKeys;
 };
