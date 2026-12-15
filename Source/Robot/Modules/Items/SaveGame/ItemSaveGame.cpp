@@ -37,6 +37,43 @@ bool UItemSaveGame::ValidateSaveData() const
 			return false;
 		}
 	}
+	if (LastAppliedTransactionSequence < 0)
+	{
+		return false;
+	}
+	TSet<int64> UsedSequences;
+	for (const TPair<FString, int64>& Pair : AppliedTransactionSequences)
+	{
+		if (Pair.Key.IsEmpty() || Pair.Value <= 0 || Pair.Value > LastAppliedTransactionSequence
+			|| !AppliedStorageTransfers.Contains(Pair.Key) || UsedSequences.Contains(Pair.Value))
+		{
+			return false;
+		}
+		UsedSequences.Add(Pair.Value);
+	}
+	for (const TPair<FString, FAppliedInventoryDelta>& Pair : AppliedTransactionDeltas)
+	{
+		if (Pair.Key.IsEmpty() || !AppliedStorageTransfers.Contains(Pair.Key))
+		{
+			return false;
+		}
+		// 增量允许负数与同槽多条记录（整槽替换），因此不能使用 AreItemEntriesValid。
+		for (const FItemData& Change : Pair.Value.Changes)
+		{
+			if (Change.Slot < 0 || Change.ItemId.IsEmpty() || Change.Count == 0
+				|| Change.Count == MIN_int64)
+			{
+				return false;
+			}
+			for (const TPair<FGameplayTag, float>& Attribute : Change.AttributeValues)
+			{
+				if (!Attribute.Key.IsValid() || !FMath::IsFinite(Attribute.Value) || Attribute.Value < 0.0f)
+				{
+					return false;
+				}
+			}
+		}
+	}
 	return true;
 }
 

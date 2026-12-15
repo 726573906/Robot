@@ -60,11 +60,13 @@ private:
 	int32 SlotIndex = INDEX_NONE;
 	UPROPERTY(ReplicatedUsing=OnRep_CoreHealth)
 	float CurrentHealth = 0.0f;
-	UPROPERTY(Replicated)
+	UPROPERTY(ReplicatedUsing=OnRep_CoreMaxHealth)
 	float MaxHealth = 0.0f;
 
 	UFUNCTION()
-	void OnRep_CoreHealth();
+	void OnRep_CoreHealth(float PreviousHealth);
+	UFUNCTION()
+	void OnRep_CoreMaxHealth();
 	void BroadcastPresentationState();
 	void ApplyCollisionSettings(ECollisionChannel InCollisionChannel);
 };

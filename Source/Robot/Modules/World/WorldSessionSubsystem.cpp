@@ -853,7 +853,13 @@ void UWorldSessionSubsystem::HandleJoinSessionComplete(const FOnlineResultInform
 	if (!Result.bWasSuccessful)
 	{
 		PendingJoinWorld.Reset();
-		GetGameInstance()->GetSubsystem<UWorldContextSubsystem>()->ClearCurrentWorld();
+		if (UGameInstance* GameInstance = GetGameInstance())
+		{
+			if (UWorldContextSubsystem* Context = GameInstance->GetSubsystem<UWorldContextSubsystem>())
+			{
+				Context->ClearCurrentWorld();
+			}
+		}
 		OnWorldJoinFinished.Broadcast(ERobotWorldOperationResult::OnlineError, Result.ErrorText);
 		return;
 	}
@@ -867,7 +873,13 @@ void UWorldSessionSubsystem::HandleJoinTimeout()
 	if (!bJoinInProgress) return;
 	bJoinInProgress = false;
 	PendingJoinWorld.Reset();
-	GetGameInstance()->GetSubsystem<UWorldContextSubsystem>()->ClearCurrentWorld();
+	if (UGameInstance* GameInstance = GetGameInstance())
+	{
+		if (UWorldContextSubsystem* Context = GameInstance->GetSubsystem<UWorldContextSubsystem>())
+		{
+			Context->ClearCurrentWorld();
+		}
+	}
 	OnWorldJoinFinished.Broadcast(ERobotWorldOperationResult::Timeout,
 		FText::FromString(TEXT("加入世界超时。")));
 }

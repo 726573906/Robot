@@ -12,6 +12,7 @@
 namespace
 {
 	constexpr int32 MaxChatLength = 256;
+	constexpr int32 MaxChatHistory = 200;
 	constexpr double MinChatIntervalSeconds = 1.0;
 }
 
@@ -20,8 +21,10 @@ ERobotChatSendResult UWorldChatSubsystem::Server_AddMessage(APlayerController* S
 {
 	OutMessage = FRobotChatMessage();
 	OutRetryAfterSeconds = 0.0f;
+	const ARobotPlayerState* RobotState = IsValid(Sender)
+		? Cast<ARobotPlayerState>(Sender->PlayerState) : nullptr;
 	if (!GetWorld() || GetWorld()->GetNetMode() == NM_Client || !IsValid(Sender)
-		|| !IsValid(Sender->PlayerState))
+		|| !IsValid(RobotState) || RobotState->GetPlayerAccountId().IsEmpty())
 	{
 		return ERobotChatSendResult::InvalidSender;
 	}
@@ -44,6 +47,13 @@ ERobotChatSendResult UWorldChatSubsystem::Server_AddMessage(APlayerController* S
 	}
 
 	const double Now = FPlatformTime::Seconds();
+	for (auto It = LastSendTimes.CreateIterator(); It; ++It)
+	{
+		if (!It.Key().IsValid())
+		{
+			It.RemoveCurrent();
+		}
+	}
 	const TWeakObjectPtr<APlayerController> SenderKey(Sender);
 	if (const double* LastSendTime = LastSendTimes.Find(SenderKey))
 	{
@@ -57,10 +67,7 @@ ERobotChatSendResult UWorldChatSubsystem::Server_AddMessage(APlayerController* S
 
 	FRobotChatMessage& Message = Messages.AddDefaulted_GetRef();
 	Message.MessageId = FGuid::NewGuid();
-	if (const ARobotPlayerState* RobotState = Cast<ARobotPlayerState>(Sender->PlayerState))
-	{
-		Message.PlayerAccountId = RobotState->GetPlayerAccountId();
-	}
+	Message.PlayerAccountId = RobotState->GetPlayerAccountId();
 	Message.PlayerName = Sender->PlayerState->GetPlayerName();
 	Message.Content = MoveTemp(Content);
 	Message.Sequence = NextSequence++;
@@ -91,6 +98,10 @@ ERobotChatSendResult UWorldChatSubsystem::Server_AddMessage(APlayerController* S
 		*Message.PlayerName, *Message.Content);
 	LastSendTimes.FindOrAdd(SenderKey) = Now;
 	OutMessage = Message;
+	if (Messages.Num() > MaxChatHistory)
+	{
+		Messages.RemoveAt(0, Messages.Num() - MaxChatHistory, EAllowShrinking::No);
+	}
 
 	for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
 	{

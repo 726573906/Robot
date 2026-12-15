@@ -346,7 +346,7 @@ bool URobotAbilitySystemComponent::Server_RequestManualRevive()
 		// 死亡掉落尚未提交时可完整恢复费用；提交后背包已进入世界箱，不能再次写回造成复制。
 		if (bCanRestoreSource && !bResumingPaidTransaction)
 		{
-			const auto FinishRefund = [WeakThis, WeakInventory, PaidItems, UserId](const bool bRefundSaved)
+			const auto FinishRefund = [WeakThis, WeakInventory, WeakInventorySubsystem, PaidItems, UserId](const bool bRefundSaved)
 			{
 				if (URobotAbilitySystemComponent* CurrentASC = WeakThis.Get())
 				{
@@ -363,7 +363,13 @@ bool URobotAbilitySystemComponent::Server_RequestManualRevive()
 					}
 					else
 					{
-						if (WeakInventory.IsValid()) WeakInventory->Server_InitItem(PaidItems);
+						// 退款失败时以当前存档缓存恢复运行时背包；PaidItems 是旧快照，可能覆盖期间已成功的事务。
+						if (WeakInventory.IsValid())
+						{
+							const TArray<FItemData> CurrentItems = WeakInventorySubsystem.IsValid()
+								? WeakInventorySubsystem->GetItemDatas(UserId) : PaidItems;
+							WeakInventory->Server_InitItem(CurrentItems);
+						}
 						CurrentASC->bManualRevivePending = true;
 						CurrentASC->bManualReviveCostAlreadyPaid = true;
 						CurrentASC->SchedulePaidManualReviveRetry();

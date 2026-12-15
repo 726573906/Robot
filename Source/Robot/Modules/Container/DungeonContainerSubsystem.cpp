@@ -234,9 +234,15 @@ bool UDungeonContainerSubsystem::BuildRandomItems(const FContainerTemplateConfig
 {
 	UDataAssetSubsystem* Assets = GetGameInstance() ? GetGameInstance()->GetSubsystem<UDataAssetSubsystem>() : nullptr;
 	UItemConfigDataAsset* Items = nullptr;
-	return Assets && Assets->GetConfigDataAsset(UItemConfigDataAsset::GetItemConfigDataAssetName(), Items)
-		&& Items && (Items->GetRandomItemsByType(Template.ItemType, Template.MinItems,
-			Template.MaxItems, Template.LootRareValue, OutItems), true);
+	if (!Assets || !Assets->GetConfigDataAsset(UItemConfigDataAsset::GetItemConfigDataAssetName(), Items)
+		|| !Items)
+	{
+		OutItems.Reset();
+		return false;
+	}
+	Items->GetRandomItemsByType(Template.ItemType, Template.MinItems,
+		Template.MaxItems, Template.LootRareValue, OutItems);
+	return Template.MinItems <= 0 || !OutItems.IsEmpty();
 }
 
 bool UDungeonContainerSubsystem::Server_EnterDungeon(const FString& DungeonId, ARobotPlayerState* PlayerState)
@@ -296,7 +302,10 @@ bool UDungeonContainerSubsystem::Server_PrepareContainer(UDungeonContainerCompon
 			FTreasureChestData Data;
 			Data.UniqueId = Container->GetTreasureChestId();
 			Data.bOpened = false;
-			if (bRoll) BuildRandomItems(Template, Data.ItemDatas);
+			if (!BuildRandomItems(Template, Data.ItemDatas))
+			{
+				return false;
+			}
 			Data.bDepleted = Data.ItemDatas.IsEmpty();
 			Chests->SetChestData(Data);
 			Container->Server_Init(Data);

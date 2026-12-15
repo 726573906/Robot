@@ -30,6 +30,10 @@ void AMechanicalCoreActor::UpdateMechanicalCoreActor(const float InCurrentHealth
 	{
 		BP_OnMechanicalCoreDamaged(PreviousHealth - CurrentHealth, CurrentHealth);
 	}
+	if (PreviousHealth > UE_KINDA_SMALL_NUMBER && CurrentHealth <= UE_KINDA_SMALL_NUMBER)
+	{
+		BP_OnMechanicalCoreDepleted();
+	}
 	BroadcastPresentationState();
 	ForceNetUpdate();
 }
@@ -55,9 +59,21 @@ bool AMechanicalCoreActor::Server_ApplyIncomingDamage(const FGameplayTagContaine
 	return true;
 }
 
-void AMechanicalCoreActor::OnRep_CoreHealth()
+void AMechanicalCoreActor::OnRep_CoreHealth(const float PreviousHealth)
 {
-	BP_OnMechanicalCoreDamaged(0.0f, CurrentHealth);
+	if (PreviousHealth > CurrentHealth + UE_KINDA_SMALL_NUMBER)
+	{
+		BP_OnMechanicalCoreDamaged(PreviousHealth - CurrentHealth, CurrentHealth);
+	}
+	if (PreviousHealth > UE_KINDA_SMALL_NUMBER && CurrentHealth <= UE_KINDA_SMALL_NUMBER)
+	{
+		BP_OnMechanicalCoreDepleted();
+	}
+	BroadcastPresentationState();
+}
+
+void AMechanicalCoreActor::OnRep_CoreMaxHealth()
+{
 	BroadcastPresentationState();
 }
 
@@ -67,7 +83,6 @@ void AMechanicalCoreActor::BroadcastPresentationState()
 	if (CurrentHealth <= UE_KINDA_SMALL_NUMBER)
 	{
 		State = EMechanicalCorePresentationState::Damaged;
-		BP_OnMechanicalCoreDepleted();
 	}
 	else if (CurrentHealth < MaxHealth - UE_KINDA_SMALL_NUMBER)
 	{

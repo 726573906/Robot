@@ -83,7 +83,6 @@ void UCurrencySubsystem::GrantCurrency(const FUniqueNetIdRepl& UserId, const int
 		if (Callback) Callback(false);
 		return;
 	}
-	const int64 OldCurrency = SaveGame->Currency;
 	SaveGame->Currency += Amount;
 	if (ARobotPlayerState* PlayerState = FindPlayerState(UserId))
 	{
@@ -93,7 +92,7 @@ void UCurrencySubsystem::GrantCurrency(const FUniqueNetIdRepl& UserId, const int
 		}
 	}
 	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
-	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, OldCurrency, Callback](const bool bSaved)
+	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, Amount, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -101,7 +100,18 @@ void UCurrencySubsystem::GrantCurrency(const FUniqueNetIdRepl& UserId, const int
 			{
 				if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId))
 				{
-					Current->Currency = OldCurrency;
+					// 只扣回本次发放的增量，不能用事务开始时的余额覆盖期间其他事务的修改。
+					// 余额不足时不做部分扣回，避免把其他事务已成功的余额一并抹掉。
+					if (Current->Currency >= Amount)
+					{
+						Current->Currency -= Amount;
+					}
+					else
+					{
+						UE_LOG(LogTemp, Error,
+							TEXT("货币发放回滚时余额不足，无法全额撤销，保留当前余额。UserId=%s"),
+							*UserId.ToString());
+					}
 					Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
 				}
 			}
@@ -184,7 +194,6 @@ void UCurrencySubsystem::ApplyCurrencyTransaction(const FUniqueNetIdRepl& UserId
 		if (Callback) Callback(false);
 		return;
 	}
-	const int64 OldCurrency = SaveGame->Currency;
 	SaveGame->Currency += Delta;
 	SaveGame->AddAppliedTransaction(TransactionId);
 	if (ARobotPlayerState* PlayerState = FindPlayerState(UserId))
@@ -195,7 +204,7 @@ void UCurrencySubsystem::ApplyCurrencyTransaction(const FUniqueNetIdRepl& UserId
 		}
 	}
 	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
-	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, OldCurrency, Callback](const bool bSaved)
+	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, Delta, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -203,9 +212,22 @@ void UCurrencySubsystem::ApplyCurrencyTransaction(const FUniqueNetIdRepl& UserId
 			{
 				if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId))
 				{
-					Current->Currency = OldCurrency;
-					Current->RemoveAppliedTransaction(TransactionId);
-					Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+					// 只减去本事务的增量，不能用事务开始时的余额覆盖期间其他事务的修改。
+					const bool bCanUndo = Delta > 0
+						? Current->Currency >= Delta
+						: Current->Currency <= MAX_int64 + Delta;
+					if (bCanUndo && Current->HasAppliedTransaction(TransactionId))
+					{
+						Current->Currency -= Delta;
+						Current->RemoveAppliedTransaction(TransactionId);
+						Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+					}
+					else
+					{
+						UE_LOG(LogTemp, Error,
+							TEXT("货币事务无法安全撤销，保留回执等待恢复。TransactionId=%s"),
+							*TransactionId);
+					}
 				}
 			}
 		}
@@ -291,9 +313,19 @@ void UCurrencySubsystem::RollbackCurrencyTransaction(const FUniqueNetIdRepl& Use
 			{
 				if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId))
 				{
-					Current->Currency += Delta;
-					Current->AddAppliedTransaction(TransactionId);
-					Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+					if ((Delta > 0 && Current->Currency > MAX_int64 - Delta)
+						|| (Delta < 0 && Current->Currency < MIN_int64 - Delta))
+					{
+						UE_LOG(LogTemp, Error,
+							TEXT("货币回滚补偿溢出，保留当前余额等待恢复。TransactionId=%s"),
+							*TransactionId);
+					}
+					else
+					{
+						Current->Currency += Delta;
+						Current->AddAppliedTransaction(TransactionId);
+						Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+					}
 				}
 			}
 		}

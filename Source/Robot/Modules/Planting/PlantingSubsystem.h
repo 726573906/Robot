@@ -48,6 +48,8 @@ private:
 	UFUNCTION() void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
 	TMap<FString,TWeakObjectPtr<UPlantingBuildingComponent>> Planters;
 	TMap<FString,TWeakObjectPtr<USeedHybridBuildingComponent>> Hybridizers;
+	/** 防止多人在背包/世界异步存档窗口内重复操作同一建筑。 */
+	TSet<FString> ActiveBuildingOperations;
 	TArray<TWeakObjectPtr<UPlantingBuildingComponent>> PendingPlanters;
 	TArray<TWeakObjectPtr<USeedHybridBuildingComponent>> PendingHybridizers;
 	TMap<FString,FUniqueNetIdRepl> PendingPlayers;

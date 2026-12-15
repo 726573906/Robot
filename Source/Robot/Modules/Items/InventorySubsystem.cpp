@@ -197,6 +197,7 @@ void UInventorySubsystem::CommitDeathTransfer(const FUniqueNetIdRepl& UserId, co
 	const TArray<FItemData> OriginalItems = SaveGame->GetItemDatas();
 	const int32 OriginalPendingId = SaveGame->GetPendingDeathDropId();
 	const bool bOriginalUsesWorldSave = SaveGame->GetPendingDeathDropUsesWorldSave();
+	const int64 OriginalTransactionSequence = SaveGame->GetLastAppliedTransactionSequence();
 	SaveGame->SetItemDatas({});
 	SaveGame->ClearPendingDeathDrop();
 	if (ARobotPlayerState* PlayerState = FindPlayerState(UserId))
@@ -208,7 +209,8 @@ void UInventorySubsystem::CommitDeathTransfer(const FUniqueNetIdRepl& UserId, co
 	}
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, OriginalItems, OriginalPendingId, bOriginalUsesWorldSave, Callback](const bool bSaved)
+		[WeakThis, UserId, OriginalItems, OriginalPendingId, bOriginalUsesWorldSave,
+			OriginalTransactionSequence, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -216,15 +218,25 @@ void UInventorySubsystem::CommitDeathTransfer(const FUniqueNetIdRepl& UserId, co
 			{
 				if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
 				{
-					CurrentSave->SetItemDatas(OriginalItems);
-					CurrentSave->SetPendingDeathDrop(OriginalPendingId, bOriginalUsesWorldSave);
-				}
-				if (ARobotPlayerState* PlayerState = Subsystem->FindPlayerState(UserId))
-				{
-					if (UInventoryComponent* Inventory = PlayerState->GetComponentByClass<UInventoryComponent>())
+					// 期间有其他背包事务成功应用时不再写回旧快照，只恢复死亡转移标记等待恢复。
+					if (CurrentSave->GetLastAppliedTransactionSequence() == OriginalTransactionSequence)
 					{
-						Inventory->Server_InitItem(OriginalItems);
+						CurrentSave->SetItemDatas(OriginalItems);
+						if (ARobotPlayerState* PlayerState = Subsystem->FindPlayerState(UserId))
+						{
+							if (UInventoryComponent* Inventory = PlayerState->GetComponentByClass<UInventoryComponent>())
+							{
+								Inventory->Server_InitItem(OriginalItems);
+							}
+						}
 					}
+					else
+					{
+						UE_LOG(LogTemp, Error,
+							TEXT("死亡转移回滚快照已过期，保留当前背包状态等待恢复。UserId=%s"),
+							*UserId.ToString());
+					}
+					CurrentSave->SetPendingDeathDrop(OriginalPendingId, bOriginalUsesWorldSave);
 				}
 			}
 		}
@@ -310,11 +322,12 @@ void UInventorySubsystem::BeginManualReviveTransaction(const FUniqueNetIdRepl& U
 		if (Callback) Callback(ExistingTransactionId == TransactionId);
 		return;
 	}
+	const int64 OriginalTransactionSequence = SaveGame->GetLastAppliedTransactionSequence();
 	SaveGame->SetItemDatas(UpdatedItems);
 	SaveGame->BeginPendingManualReviveTransaction(TransactionId, OriginalItems);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, OriginalItems, TransactionId, Callback](const bool bSaved)
+		[WeakThis, UserId, OriginalItems, TransactionId, OriginalTransactionSequence, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -323,7 +336,16 @@ void UInventorySubsystem::BeginManualReviveTransaction(const FUniqueNetIdRepl& U
 				if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId);
 					CurrentSave && CurrentSave->GetPendingManualReviveTransactionId() == TransactionId)
 				{
-					CurrentSave->SetItemDatas(OriginalItems);
+					if (CurrentSave->GetLastAppliedTransactionSequence() == OriginalTransactionSequence)
+					{
+						CurrentSave->SetItemDatas(OriginalItems);
+					}
+					else
+					{
+						UE_LOG(LogTemp, Error,
+							TEXT("手动复活事务回滚快照已过期，保留当前背包状态等待恢复。TransactionId=%s"),
+							*TransactionId);
+					}
 					CurrentSave->ClearPendingManualReviveTransaction();
 				}
 			}
@@ -345,11 +367,12 @@ void UInventorySubsystem::RollbackManualReviveTransaction(const FUniqueNetIdRepl
 		return;
 	}
 	const TArray<FItemData> PaidItems = SaveGame->GetItemDatas();
+	const int64 OriginalTransactionSequence = SaveGame->GetLastAppliedTransactionSequence();
 	SaveGame->SetItemDatas(OriginalItems);
 	SaveGame->ClearPendingManualReviveTransaction();
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, PaidItems, OriginalItems, TransactionId, Callback](const bool bSaved)
+		[WeakThis, UserId, PaidItems, OriginalItems, TransactionId, OriginalTransactionSequence, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -357,8 +380,18 @@ void UInventorySubsystem::RollbackManualReviveTransaction(const FUniqueNetIdRepl
 			{
 				if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
 				{
-					CurrentSave->SetItemDatas(PaidItems);
-					CurrentSave->BeginPendingManualReviveTransaction(TransactionId, OriginalItems);
+					// 仅在没有更新的成功事务时才写回退款前状态，避免覆盖其他系统已提交的修改。
+					if (CurrentSave->GetLastAppliedTransactionSequence() == OriginalTransactionSequence)
+					{
+						CurrentSave->SetItemDatas(PaidItems);
+						CurrentSave->BeginPendingManualReviveTransaction(TransactionId, OriginalItems);
+					}
+					else
+					{
+						UE_LOG(LogTemp, Error,
+							TEXT("手动复活退款回滚快照已过期，保留当前背包状态等待恢复。TransactionId=%s"),
+							*TransactionId);
+					}
 				}
 			}
 		}
@@ -442,6 +475,78 @@ FString UInventorySubsystem::GetPendingManualReviveTransactionId(const FUniqueNe
 	return FString();
 }
 
+bool UInventorySubsystem::ApplyInventorySlotDelta(const FUniqueNetIdRepl& UserId,
+	const TArray<FItemData>& Delta)
+{
+	UItemSaveGame* SaveGame = GetSaveGame<UItemSaveGame>(UserId);
+	ARobotPlayerState* PlayerState = FindPlayerState(UserId);
+	UInventoryComponent* Inventory = PlayerState ? PlayerState->GetComponentByClass<UInventoryComponent>() : nullptr;
+	if (!SaveGame || !Inventory)
+	{
+		return false;
+	}
+	if (Delta.IsEmpty())
+	{
+		return true;
+	}
+	TArray<FItemData> BeforeDelta;
+	Inventory->Server_GetItems(BeforeDelta);
+	// 先执行减量腾出空间，再执行增量；任一步失败都只恢复本次操作前的当前状态。
+	for (int32 Pass = 0; Pass < 2; ++Pass)
+	{
+		for (const FItemData& Change : Delta)
+		{
+			const bool bRemoval = Change.Count < 0;
+			if ((Pass == 0) != bRemoval)
+			{
+				continue;
+			}
+			if (!Inventory->Server_ApplyItemChangeNoSave(Change))
+			{
+				Inventory->Server_InitItem(BeforeDelta);
+				return false;
+			}
+		}
+	}
+	TArray<FItemData> UpdatedItems;
+	Inventory->Server_GetItems(UpdatedItems);
+	SaveGame->SetItemDatas(UpdatedItems);
+	return true;
+}
+
+bool UInventorySubsystem::UndoInventoryTransactionDelta(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const TArray<FItemData>& AppliedDelta)
+{
+	UItemSaveGame* SaveGame = GetSaveGame<UItemSaveGame>(UserId);
+	if (!SaveGame || !SaveGame->HasAppliedStorageTransfer(TransactionId))
+	{
+		return false;
+	}
+	TArray<FItemData> UndoDelta;
+	UndoDelta.Reserve(AppliedDelta.Num());
+	for (const FItemData& Change : AppliedDelta)
+	{
+		if (Change.Count == MIN_int64 || Change.Count == 0)
+		{
+			return false;
+		}
+		FItemData Undo = Change;
+		Undo.Count = -Change.Count;
+		UndoDelta.Add(Undo);
+	}
+	if (UndoDelta.IsEmpty())
+	{
+		SaveGame->RemoveAppliedStorageTransfer(TransactionId);
+		return true;
+	}
+	if (!ApplyInventorySlotDelta(UserId, UndoDelta))
+	{
+		return false;
+	}
+	SaveGame->RemoveAppliedStorageTransfer(TransactionId);
+	return true;
+}
+
 void UInventorySubsystem::ApplyInventoryTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
 	const int32 TargetSlot, const FString& ItemId, const int64 ItemDelta, const int32 ItemValue,
 	const FRobotWriteSaveCallback& Callback, const bool bRequireExactValue)
@@ -518,25 +623,23 @@ void UInventorySubsystem::ApplyInventoryTransaction(const FUniqueNetIdRepl& User
 
 	TArray<FItemData> UpdatedItems;
 	Inventory->Server_GetItems(UpdatedItems);
+	const TArray<FItemData> AppliedDelta = UItemSaveGame::ComputeSlotDelta(OriginalItems, UpdatedItems);
 	SaveGame->SetItemDatas(UpdatedItems);
-	SaveGame->AddAppliedStorageTransfer(TransactionId);
+	SaveGame->AddAppliedStorageTransfer(TransactionId, AppliedDelta);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
-	const TWeakObjectPtr<UInventoryComponent> WeakInventory(Inventory);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, WeakInventory, UserId, TransactionId, OriginalItems, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, AppliedDelta, Callback](const bool bSaved)
 		{
 			if (!bSaved)
 			{
-				if (UInventoryComponent* CurrentInventory = WeakInventory.Get())
-				{
-					CurrentInventory->Server_InitItem(OriginalItems);
-				}
+				// 只撤销本事务的增量；写回事务开始时的整份快照会覆盖期间已成功的其他事务。
 				if (UInventorySubsystem* Subsystem = WeakThis.Get())
 				{
-					if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
+					if (!Subsystem->UndoInventoryTransactionDelta(UserId, TransactionId, AppliedDelta))
 					{
-						CurrentSave->SetItemDatas(OriginalItems);
-						CurrentSave->RemoveAppliedStorageTransfer(TransactionId);
+						UE_LOG(LogTemp, Error,
+							TEXT("背包事务回滚无法安全撤销，保留回执等待恢复。TransactionId=%s"),
+							*TransactionId);
 					}
 				}
 			}
@@ -594,25 +697,43 @@ void UInventorySubsystem::RollbackInventoryTransaction(const FUniqueNetIdRepl& U
 	}
 	TArray<FItemData> UpdatedItems;
 	Inventory->Server_GetItems(UpdatedItems);
+	// 回滚本身是一次逆增量；保存失败时也只把该逆增量再撤销一次，不写回滚前的整份快照。
+	const TArray<FItemData> RollbackDelta = UItemSaveGame::ComputeSlotDelta(OriginalItems, UpdatedItems);
 	SaveGame->SetItemDatas(UpdatedItems);
 	SaveGame->RemoveAppliedStorageTransfer(TransactionId);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
-	const TWeakObjectPtr<UInventoryComponent> WeakInventory(Inventory);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, WeakInventory, UserId, TransactionId, OriginalItems, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, RollbackDelta, Callback](const bool bSaved)
 		{
 			if (!bSaved)
 			{
-				if (UInventoryComponent* CurrentInventory = WeakInventory.Get())
-				{
-					CurrentInventory->Server_InitItem(OriginalItems);
-				}
 				if (UInventorySubsystem* Subsystem = WeakThis.Get())
 				{
-					if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
+					TArray<FItemData> UndoDelta;
+					bool bValid = true;
+					for (const FItemData& Change : RollbackDelta)
 					{
-						CurrentSave->SetItemDatas(OriginalItems);
-						CurrentSave->AddAppliedStorageTransfer(TransactionId);
+						if (Change.Count == MIN_int64 || Change.Count == 0)
+						{
+							bValid = false;
+							break;
+						}
+						FItemData Undo = Change;
+						Undo.Count = -Change.Count;
+						UndoDelta.Add(Undo);
+					}
+					if (bValid && Subsystem->ApplyInventorySlotDelta(UserId, UndoDelta))
+					{
+						if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
+						{
+							CurrentSave->AddAppliedStorageTransfer(TransactionId, UndoDelta);
+						}
+					}
+					else
+					{
+						UE_LOG(LogTemp, Error,
+							TEXT("背包事务回滚补偿失败，保留当前状态等待恢复。TransactionId=%s"),
+							*TransactionId);
 					}
 				}
 			}
@@ -635,9 +756,11 @@ void UInventorySubsystem::FinalizeInventoryTransaction(const FUniqueNetIdRepl& U
 		}
 		return;
 	}
+	TArray<FItemData> FinalizedDelta;
+	SaveGame->GetAppliedTransactionDelta(TransactionId, FinalizedDelta);
 	SaveGame->RemoveAppliedStorageTransfer(TransactionId);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
-	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, Callback](const bool bSaved)
+	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, FinalizedDelta, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -645,7 +768,7 @@ void UInventorySubsystem::FinalizeInventoryTransaction(const FUniqueNetIdRepl& U
 			{
 				if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
 				{
-					CurrentSave->AddAppliedStorageTransfer(TransactionId);
+					CurrentSave->AddAppliedStorageTransfer(TransactionId, FinalizedDelta);
 				}
 			}
 		}
@@ -717,25 +840,23 @@ void UInventorySubsystem::ApplyInventoryExchangeTransaction(const FUniqueNetIdRe
 
 	TArray<FItemData> UpdatedItems;
 	Inventory->Server_GetItems(UpdatedItems);
+	const TArray<FItemData> AppliedDelta = UItemSaveGame::ComputeSlotDelta(OriginalItems, UpdatedItems);
 	SaveGame->SetItemDatas(UpdatedItems);
-	SaveGame->AddAppliedStorageTransfer(TransactionId);
+	SaveGame->AddAppliedStorageTransfer(TransactionId, AppliedDelta);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
-	const TWeakObjectPtr<UInventoryComponent> WeakInventory(Inventory);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, WeakInventory, UserId, TransactionId, OriginalItems, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, AppliedDelta, Callback](const bool bSaved)
 		{
 			if (!bSaved)
 			{
-				if (UInventoryComponent* CurrentInventory = WeakInventory.Get())
-				{
-					CurrentInventory->Server_InitItem(OriginalItems);
-				}
+				// 只撤销本事务的增量；写回事务开始时的整份快照会覆盖期间已成功的其他事务。
 				if (UInventorySubsystem* Subsystem = WeakThis.Get())
 				{
-					if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
+					if (!Subsystem->UndoInventoryTransactionDelta(UserId, TransactionId, AppliedDelta))
 					{
-						CurrentSave->SetItemDatas(OriginalItems);
-						CurrentSave->RemoveAppliedStorageTransfer(TransactionId);
+						UE_LOG(LogTemp, Error,
+							TEXT("背包事务回滚无法安全撤销，保留回执等待恢复。TransactionId=%s"),
+							*TransactionId);
 					}
 				}
 			}
@@ -793,25 +914,23 @@ void UInventorySubsystem::ApplyInventoryBatchTransaction(const FUniqueNetIdRepl&
 	}
 	TArray<FItemData> UpdatedItems;
 	Inventory->Server_GetItems(UpdatedItems);
+	const TArray<FItemData> AppliedDelta = UItemSaveGame::ComputeSlotDelta(OriginalItems, UpdatedItems);
 	SaveGame->SetItemDatas(UpdatedItems);
-	SaveGame->AddAppliedStorageTransfer(TransactionId);
+	SaveGame->AddAppliedStorageTransfer(TransactionId, AppliedDelta);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
-	const TWeakObjectPtr<UInventoryComponent> WeakInventory(Inventory);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, WeakInventory, UserId, TransactionId, OriginalItems, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, AppliedDelta, Callback](const bool bSaved)
 		{
 			if (!bSaved)
 			{
-				if (UInventoryComponent* CurrentInventory = WeakInventory.Get())
-				{
-					CurrentInventory->Server_InitItem(OriginalItems);
-				}
+				// 只撤销本事务的增量；写回事务开始时的整份快照会覆盖期间已成功的其他事务。
 				if (UInventorySubsystem* Subsystem = WeakThis.Get())
 				{
-					if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
+					if (!Subsystem->UndoInventoryTransactionDelta(UserId, TransactionId, AppliedDelta))
 					{
-						CurrentSave->SetItemDatas(OriginalItems);
-						CurrentSave->RemoveAppliedStorageTransfer(TransactionId);
+						UE_LOG(LogTemp, Error,
+							TEXT("背包事务回滚无法安全撤销，保留回执等待恢复。TransactionId=%s"),
+							*TransactionId);
 					}
 				}
 			}
@@ -838,6 +957,54 @@ void UInventorySubsystem::RollbackInventoryBatchTransaction(const FUniqueNetIdRe
 		if (Callback) Callback(true);
 		return;
 	}
+	// 优先用存档中持久化的本事务增量做精确撤销：跨重启恢复与并发事务都不会被旧快照覆盖。
+	TArray<FItemData> AppliedDelta;
+	if (SaveGame->GetAppliedTransactionDelta(TransactionId, AppliedDelta))
+	{
+		if (!UndoInventoryTransactionDelta(UserId, TransactionId, AppliedDelta))
+		{
+			UE_LOG(LogTemp, Error,
+				TEXT("背包批量事务无法安全撤销，保留回执等待恢复。TransactionId=%s"),
+				*TransactionId);
+			if (Callback) Callback(false);
+			return;
+		}
+		const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
+		Server_SaveSaveGame(UserId, SaveGame,
+			[WeakThis, UserId, TransactionId, AppliedDelta, Callback](const bool bSaved)
+			{
+				if (!bSaved)
+				{
+					if (UInventorySubsystem* Subsystem = WeakThis.Get())
+					{
+						if (Subsystem->ApplyInventorySlotDelta(UserId, AppliedDelta))
+						{
+							if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
+							{
+								CurrentSave->AddAppliedStorageTransfer(TransactionId, AppliedDelta);
+							}
+						}
+						else
+						{
+							UE_LOG(LogTemp, Error,
+								TEXT("背包批量回滚未落盘且补偿失败，等待恢复。TransactionId=%s"),
+								*TransactionId);
+						}
+					}
+				}
+				if (Callback) Callback(bSaved);
+			});
+		return;
+	}
+
+	// 旧存档没有增量记录，只能使用整份快照；此时必须确认没有更新的成功事务。
+	if (SaveGame->HasNewerAppliedTransaction(TransactionId))
+	{
+		UE_LOG(LogTemp, Error,
+			TEXT("拒绝用过期快照回滚背包事务，保留回执等待恢复。TransactionId=%s"), *TransactionId);
+		if (Callback) Callback(false);
+		return;
+	}
 	ARobotPlayerState* PlayerState = FindPlayerState(UserId);
 	UInventoryComponent* Inventory = PlayerState ? PlayerState->GetComponentByClass<UInventoryComponent>() : nullptr;
 	if (!Inventory)
@@ -846,26 +1013,31 @@ void UInventorySubsystem::RollbackInventoryBatchTransaction(const FUniqueNetIdRe
 		return;
 	}
 	const TArray<FItemData> TransactionItems = SaveGame->GetItemDatas();
+	const TArray<FItemData> RestoreDelta = UItemSaveGame::ComputeSlotDelta(OriginalItems, TransactionItems);
 	Inventory->Server_InitItem(OriginalItems);
 	SaveGame->SetItemDatas(OriginalItems);
 	SaveGame->RemoveAppliedStorageTransfer(TransactionId);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
-	const TWeakObjectPtr<UInventoryComponent> WeakInventory(Inventory);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, WeakInventory, UserId, TransactionId, TransactionItems, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, RestoreDelta, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
-			if (UInventoryComponent* CurrentInventory = WeakInventory.Get())
-			{
-				CurrentInventory->Server_InitItem(TransactionItems);
-			}
+			// 补偿回滚只需把回滚造成的增量再逆过来，不能写回整份旧快照。
 			if (UInventorySubsystem* Subsystem = WeakThis.Get())
 			{
-				if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
+				if (Subsystem->ApplyInventorySlotDelta(UserId, RestoreDelta))
 				{
-					CurrentSave->SetItemDatas(TransactionItems);
-					CurrentSave->AddAppliedStorageTransfer(TransactionId);
+					if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
+					{
+						CurrentSave->AddAppliedStorageTransfer(TransactionId, RestoreDelta);
+					}
+				}
+				else
+				{
+					UE_LOG(LogTemp, Error,
+						TEXT("背包批量回滚补偿失败，保留当前状态等待恢复。TransactionId=%s"),
+						*TransactionId);
 				}
 			}
 		}

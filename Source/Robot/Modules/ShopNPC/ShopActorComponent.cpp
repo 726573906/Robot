@@ -609,11 +609,21 @@ void UShopSubsystem::PurchaseTransactional(UShopActorComponent* Component, const
 				{
 					// 在线请求内扣款失败时撤销刚发放的奖励；此补偿不用于崩溃恢复。
 					CurrentInventory->RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems,
-						[WeakThis, ActiveKey, Callback](const bool)
+						[WeakThis, ActiveKey, TransactionId, Callback](const bool bRolledBack)
 					{
 						if (UShopSubsystem* Inner = WeakThis.Get())
 						{
-							Inner->ActivePurchaseTransactions.Remove(ActiveKey);
+							if (bRolledBack)
+							{
+								Inner->ActivePurchaseTransactions.Remove(ActiveKey);
+							}
+							else
+							{
+								// 奖励仍在背包中，保留购买锁避免重复购买，并交由回执恢复处理。
+								UE_LOG(LogTemp, Error,
+									TEXT("商店购买奖励撤销未完成，保留购买锁等待恢复。TransactionId=%s"),
+									*TransactionId);
+							}
 						}
 						if (Callback) Callback(false);
 					});

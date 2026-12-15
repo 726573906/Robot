@@ -103,12 +103,26 @@ void UWorldChatComponent::Client_ReceiveChatSendFeedback_Implementation(
 
 bool UWorldChatComponent::CacheMessage(const FRobotChatMessage& Message)
 {
+	constexpr int32 MaxCachedChatHistory = 200;
 	if (!Message.MessageId.IsValid() || CachedMessageIds.Contains(Message.MessageId))
 	{
 		return false;
 	}
 	CachedMessageIds.Add(Message.MessageId);
 	CachedMessages.Add(Message);
+	if (CachedMessages.Num() > MaxCachedChatHistory)
+	{
+		int32 OldestIndex = 0;
+		for (int32 Index = 1; Index < CachedMessages.Num(); ++Index)
+		{
+			if (CachedMessages[Index].Sequence < CachedMessages[OldestIndex].Sequence)
+			{
+				OldestIndex = Index;
+			}
+		}
+		CachedMessageIds.Remove(CachedMessages[OldestIndex].MessageId);
+		CachedMessages.RemoveAt(OldestIndex, 1, EAllowShrinking::No);
+	}
 	return true;
 }
 
