@@ -52,4 +52,7 @@ struct FStorageItemDatas : public FItemDatas
 	bool bGarbageInitialized = false;
 	UPROPERTY()
 	bool bPendingDeathTalentFinalize = false;
+	/** 垃圾堆奖励读条完成后获得领取资格的玩家身份键；取空前持续有效。 */
+	UPROPERTY()
+	FString RewardReadAuthorizedUserKey;
 };

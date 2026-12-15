@@ -103,6 +103,16 @@ void USaveGameSubsystem::Deinitialize()
 			}
 		}
 	}
+	for (TPair<FString, TArray<FRobotLoadSaveDetailedCallback>>& Pair : DetailedLoadHandlers)
+	{
+		for (FRobotLoadSaveDetailedCallback& Callback : Pair.Value)
+		{
+			if (Callback)
+			{
+				Callback(false, false, nullptr);
+			}
+		}
+	}
 	for (TPair<FString, FRobotPendingCloudWrite>& Pair : PendingCloudWrites)
 	{
 		for (FRobotWriteSaveCallback& Callback : Pair.Value.ActiveCallbacks)
@@ -121,12 +131,26 @@ void USaveGameSubsystem::Deinitialize()
 		}
 	}
 	LoadHandlers.Empty();
+	DetailedLoadHandlers.Empty();
 	PendingCloudWrites.Empty();
 	AllSaveGames.Empty();
 	Super::Deinitialize();
 }
 
 void USaveGameSubsystem::Server_LoadSaveGame(const FUniqueNetIdRepl& UserId, FRobotLoadSaveCallback Callback)
+{
+	if (!Callback)
+	{
+		Server_LoadSaveGame(UserId, FRobotLoadSaveDetailedCallback());
+		return;
+	}
+	Server_LoadSaveGame(UserId, [Callback](const bool bWasSuccessful, const bool, UBaseSaveGame* InSaveGame)
+	{
+		Callback(bWasSuccessful, InSaveGame);
+	});
+}
+
+void USaveGameSubsystem::Server_LoadSaveGame(const FUniqueNetIdRepl& UserId, FRobotLoadSaveDetailedCallback Callback)
 {
 	const FString SlotName = GetSlotName();
 	const FRobotSaveId SaveId = ResolveSaveId(UserId, SlotName);
@@ -135,7 +159,7 @@ void USaveGameSubsystem::Server_LoadSaveGame(const FUniqueNetIdRepl& UserId, FRo
 		UE_LOG(LogTemp, Error, TEXT("拒绝加载无效存档 ID：%s"), *SaveId.ToDebugString());
 		if (Callback)
 		{
-			Callback(false, nullptr);
+			Callback(false, false, nullptr);
 		}
 		return;
 	}
@@ -144,12 +168,12 @@ void USaveGameSubsystem::Server_LoadSaveGame(const FUniqueNetIdRepl& UserId, FRo
 	{
 		if (Callback)
 		{
-			Callback(true, CachedSave);
+			Callback(true, false, CachedSave);
 		}
 		return;
 	}
 
-	TArray<FRobotLoadSaveCallback>& Callbacks = LoadHandlers.FindOrAdd(Key);
+	TArray<FRobotLoadSaveDetailedCallback>& Callbacks = DetailedLoadHandlers.FindOrAdd(Key);
 	if (Callback)
 	{
 		Callbacks.Add(MoveTemp(Callback));
@@ -189,14 +213,14 @@ void USaveGameSubsystem::Server_LoadSaveGame(const FUniqueNetIdRepl& UserId, FRo
 		{
 			FlushOfflineCloudWrites();
 		}
-		LoadLocalSave(UserId, SlotName, Key);
+		LoadLocalSave(UserId, SlotName, Key, nullptr, true);
 		return;
 	}
 	if (bHasPersistedCloudWrite)
 	{
 		// 待上传标记存在但内容损坏时，云端版本可能落后。此时宁可只读取本地，也不能让旧云存档覆盖本地。
 		UE_LOG(LogTemp, Error, TEXT("云上传日志损坏，已阻止云端覆盖本地存档：%s"), *Key);
-		LoadLocalSave(UserId, SlotName, Key);
+		LoadLocalSave(UserId, SlotName, Key, nullptr, true);
 		return;
 	}
 
@@ -215,7 +239,7 @@ void USaveGameSubsystem::Server_LoadSaveGame(const FUniqueNetIdRepl& UserId, FRo
 					[WeakThis, UserId, SlotName, Key]()
 					{
 						USaveGameSubsystem* Subsystem = WeakThis.Get();
-						if (!Subsystem || !Subsystem->LoadHandlers.Contains(Key))
+						if (!Subsystem || !Subsystem->DetailedLoadHandlers.Contains(Key))
 						{
 							return;
 						}
@@ -234,7 +258,7 @@ void USaveGameSubsystem::OnLoadGameComplete(bool bWasSuccessful, const FUniqueNe
 {
 	const FUniqueNetIdRepl UserIdRepl = UserId;
 	const FString Key = GetUserIdSlotName(FileName, UserIdRepl);
-	if (!LoadHandlers.Contains(Key))
+	if (!DetailedLoadHandlers.Contains(Key))
 	{
 		return;
 	}
@@ -259,11 +283,11 @@ void USaveGameSubsystem::OnLoadGameComplete(bool bWasSuccessful, const FUniqueNe
 		}
 	}
 
-	LoadLocalSave(UserIdRepl, FileName, Key, &CloudCandidate);
+	LoadLocalSave(UserIdRepl, FileName, Key, &CloudCandidate, bWasSuccessful);
 }
 
 void USaveGameSubsystem::LoadLocalSave(const FUniqueNetIdRepl& UserId, const FString& SlotName, const FString& Key,
-	const FRobotSaveCandidate* CloudCandidate)
+	const FRobotSaveCandidate* CloudCandidate, const bool bCloudFileFound)
 {
 	FRobotSaveCandidate LocalCandidate = LoadLocalCandidate(UserId, SlotName);
 	FRobotSaveCandidate LocalAfterCloud;
@@ -286,7 +310,11 @@ void USaveGameSubsystem::LoadLocalSave(const FUniqueNetIdRepl& UserId, const FSt
 	{
 		SelectedCandidate = &LocalCandidate;
 	}
-	FinishLoad(Key, SelectedCandidate != nullptr, SelectedCandidate ? SelectedCandidate->SaveGame : nullptr);
+	const bool bLocalFileFound = IFileManager::Get().FileExists(*GetSavePath(SlotName, UserId))
+		|| IFileManager::Get().FileExists(*GetBackupSavePath(SlotName, UserId));
+	const bool bSaveNotFound = !bLocalFileFound && !bCloudFileFound;
+	FinishLoad(Key, SelectedCandidate != nullptr, bSaveNotFound,
+		SelectedCandidate ? SelectedCandidate->SaveGame : nullptr);
 }
 
 bool USaveGameSubsystem::BuildSaveData(UBaseSaveGame* SaveGame, TArray<uint8>& OutData) const
@@ -488,13 +516,20 @@ bool USaveGameSubsystem::IsCandidateNewer(const FRobotSaveCandidate& Candidate, 
 		|| (Candidate.Revision == Other.Revision && Candidate.SavedAtUnixSeconds > Other.SavedAtUnixSeconds);
 }
 
-void USaveGameSubsystem::FinishLoad(const FString& Key, bool bWasSuccessful, UBaseSaveGame* SaveGame)
+void USaveGameSubsystem::FinishLoad(const FString& Key, bool bWasSuccessful,
+	const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 {
 	TArray<FRobotLoadSaveCallback> Callbacks;
 	if (TArray<FRobotLoadSaveCallback>* FoundCallbacks = LoadHandlers.Find(Key))
 	{
 		Callbacks = MoveTemp(*FoundCallbacks);
 		LoadHandlers.Remove(Key);
+	}
+	TArray<FRobotLoadSaveDetailedCallback> DetailedCallbacks;
+	if (TArray<FRobotLoadSaveDetailedCallback>* FoundDetailed = DetailedLoadHandlers.Find(Key))
+	{
+		DetailedCallbacks = MoveTemp(*FoundDetailed);
+		DetailedLoadHandlers.Remove(Key);
 	}
 	if (bWasSuccessful && IsValid(SaveGame))
 	{
@@ -515,6 +550,64 @@ void USaveGameSubsystem::FinishLoad(const FString& Key, bool bWasSuccessful, UBa
 			Callback(bWasSuccessful, SaveGame);
 		}
 	}
+	for (FRobotLoadSaveDetailedCallback& Callback : DetailedCallbacks)
+	{
+		if (Callback)
+		{
+			Callback(bWasSuccessful, bSaveNotFound, SaveGame);
+		}
+	}
+}
+
+bool USaveGameSubsystem::EnsureSaveGameAfterLoad(const FUniqueNetIdRepl& UserId,
+	const bool bSucceeded, const bool bSaveNotFound)
+{
+	if (bSucceeded)
+	{
+		return true;
+	}
+	if (bSaveNotFound)
+	{
+		InitSaveGame(UserId);
+		return GetSaveGame<UBaseSaveGame>(UserId) != nullptr;
+	}
+	QuarantineCorruptSave(UserId);
+	UE_LOG(LogTemp, Error, TEXT("存档加载失败且文件存在，已隔离损坏文件并停止使用空存档覆盖：%s"),
+		*ResolveSaveId(UserId).ToDebugString());
+	return false;
+}
+
+bool USaveGameSubsystem::QuarantineCorruptSave(const FUniqueNetIdRepl& UserId, const FString& SlotName)
+{
+	const FString ResolvedSlot = SlotName.IsEmpty() ? GetSlotName() : SlotName;
+	const FRobotSaveId SaveId = ResolveSaveId(UserId, ResolvedSlot);
+	if (!SaveId.IsValid())
+	{
+		return false;
+	}
+	const FString Stamp = FDateTime::UtcNow().ToString(TEXT("%Y%m%d-%H%M%S"));
+	int32 MovedCount = 0;
+	const auto MoveAside = [&MovedCount, &Stamp](const FString& Path)
+	{
+		if (!IFileManager::Get().FileExists(*Path))
+		{
+			return;
+		}
+		const FString QuarantinePath = Path + TEXT(".corrupt-") + Stamp;
+		if (IFileManager::Get().Move(*QuarantinePath, *Path, true, true))
+		{
+			++MovedCount;
+		}
+	};
+	MoveAside(GetSavePath(ResolvedSlot, UserId));
+	MoveAside(GetBackupSavePath(ResolvedSlot, UserId));
+	if (MovedCount > 0)
+	{
+		AllSaveGames.Remove(SaveId.ToCacheKey());
+		RevisionConflictedSaveKeys.Remove(SaveId.ToCacheKey());
+		UE_LOG(LogTemp, Error, TEXT("已隔离损坏存档，避免空存档覆盖原文件：%s"), *SaveId.ToDebugString());
+	}
+	return MovedCount > 0;
 }
 
 void USaveGameSubsystem::Server_SaveSaveGame(const FUniqueNetIdRepl& UserId, UBaseSaveGame* InSaveGame, const FRobotWriteSaveCallback& OnSaveComplete)

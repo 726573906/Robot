@@ -40,7 +40,7 @@ public:
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	bool HasPendingEquipmentTransactions(const FUniqueNetIdRepl& UserId);
 	void ResolvePendingEquipmentTransactions(const FUniqueNetIdRepl& UserId,
-		const FRobotWriteSaveCallback& Callback);
+		const FRobotWriteSaveCallback& Callback, double DeadlineSeconds = 0.0);
 	/** 根据核心独立存档重建运行时核心容器、技能、战斗状态和角色表现。 */
 	void RefreshEquippedCoreRuntime(const FUniqueNetIdRepl& UserId,
 		bool bRebuildCoreActors = true, bool bResetSelectedCore = true);

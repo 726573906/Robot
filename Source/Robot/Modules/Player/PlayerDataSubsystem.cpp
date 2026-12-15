@@ -397,9 +397,14 @@ ARobotPlayerState* UPlayerDataSubsystem::FindPlayerState(const FUniqueNetIdRepl&
 void UPlayerDataSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
 	RuntimeDataAppliedUsers.Remove(RobotPlayerIdentity::MakeKey(UserId));
-	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, UBaseSaveGame* SaveGame)
+	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded,
+		const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 	{
-		if (!bSucceeded || !Cast<UPlayerDynamicDataSaveGame>(SaveGame))
+		if (!bSucceeded)
+		{
+			EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
+		}
+		else if (!Cast<UPlayerDynamicDataSaveGame>(SaveGame))
 		{
 			InitSaveGame(UserId);
 		}

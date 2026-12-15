@@ -30,6 +30,8 @@
 namespace
 {
 	const FName BuildingSaveParticipant(TEXT("Buildings"));
+	/** 建筑事务等待其他子系统收敛的最大重试次数，超时后释放活动锁并保留可恢复日志。 */
+	constexpr int32 MaxBuildingTransactionRetries = 60;
 
 	struct FConfiguredOrientedBox
 	{
@@ -148,6 +150,39 @@ void UBuildingManagerSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UBuildingManagerSubsystem::Deinitialize()
 {
+	// 解绑动态委托，避免 GameInstance 子系统重建或 PIE 重开后回调已销毁对象。
+	if (UGameInstance* GameInstance = GetGameInstance())
+	{
+		if (UServerSubsystem* Server = GameInstance->GetSubsystem<UServerSubsystem>())
+		{
+			Server->OnServerStartGame.RemoveAll(this);
+			Server->OnServerQuitGame.RemoveAll(this);
+		}
+	}
+	OnBuildingCompleted.Clear();
+	OnBuildingActorReady.Clear();
+
+	// 只清理运行态索引和等待集合；Actor 销毁交由世界/分区系统按生命周期处理。
+	BuildingMap.Empty();
+	BuildingItemIndex.Empty();
+	BuildingRootIdIndex.Empty();
+	ItemIdMap.Empty();
+	PendingBuildingLoadUsers.Empty();
+	PendingTransactionRecoveryUsers.Empty();
+	ActiveBuildingTransactions.Empty();
+	BuildingTransactionRetryCounts.Empty();
+	ActiveBuildingDestructions.Empty();
+	ActiveBuildingRepairTransactions.Empty();
+	DestructionIdsInRecovery.Empty();
+	PendingDestructionJournalWrites.Empty();
+	PendingDestructionRecoveryCallbacks.Empty();
+	bDestructionRecoveryInFlight = false;
+	bBuildingsInitialized = false;
+	bWorldBuildingConfigLoaded = false;
+	bSystemBuildingsInitialized = false;
+	bRestoringBuildings = false;
+	bAutoSaveInFlight = false;
+	ActiveClientPreviewBuilding.Reset();
 	Super::Deinitialize();
 }
 
@@ -247,14 +282,16 @@ void UBuildingManagerSubsystem::Init(const FUniqueNetIdRepl& UserId)
 void UBuildingManagerSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
 	const FUniqueNetIdRepl WorldSaveId;
-	Server_LoadSaveGame(WorldSaveId, [this, UserId, WorldSaveId](const bool bWasSuccessful, UBaseSaveGame* InSaveGame)
+	Server_LoadSaveGame(WorldSaveId, [this, UserId, WorldSaveId](const bool bWasSuccessful,
+		const bool bSaveNotFound, UBaseSaveGame* InSaveGame)
 	{
-		if (!bWasSuccessful || !Cast<UBuildingDataSaveGame>(InSaveGame))
+		if (!bWasSuccessful)
 		{
-			if (!GetSaveGame<UBuildingDataSaveGame>(WorldSaveId))
-			{
-				InitSaveGame(WorldSaveId);
-			}
+			EnsureSaveGameAfterLoad(WorldSaveId, bWasSuccessful, bSaveNotFound);
+		}
+		else if (!Cast<UBuildingDataSaveGame>(InSaveGame) && !GetSaveGame<UBuildingDataSaveGame>(WorldSaveId))
+		{
+			InitSaveGame(WorldSaveId);
 		}
 		if (!BuildingDataTable || !ItemDataTable)
 		{
@@ -497,16 +534,31 @@ void UBuildingManagerSubsystem::SaveBuildingsWithRetry(const FRobotWriteSaveCall
 	});
 }
 
-void UBuildingManagerSubsystem::ScheduleBuildingTransactionRetry(TFunction<void()> RetryOperation) const
+bool UBuildingManagerSubsystem::ScheduleBuildingTransactionRetry(const FString& TransactionId,
+	const FRobotWriteSaveCallback& FailureCallback, TFunction<void()> RetryOperation)
 {
 	UWorld* World = GetWorld();
-	if (!World || !RetryOperation)
+	if (!World || !RetryOperation || TransactionId.IsEmpty())
 	{
-		return;
+		if (FailureCallback) FailureCallback(false);
+		return false;
 	}
+	int32& RetryCount = BuildingTransactionRetryCounts.FindOrAdd(TransactionId);
+	if (RetryCount >= MaxBuildingTransactionRetries)
+	{
+		UE_LOG(LogTemp, Error,
+			TEXT("建筑事务等待外部子系统收敛超时，释放活动锁并保留日志等待登录恢复。TransactionId=%s"),
+			*TransactionId);
+		BuildingTransactionRetryCounts.Remove(TransactionId);
+		ActiveBuildingTransactions.Remove(TransactionId);
+		if (FailureCallback) FailureCallback(false);
+		return false;
+	}
+	++RetryCount;
 	FTimerHandle RetryHandle;
 	World->GetTimerManager().SetTimer(RetryHandle, FTimerDelegate::CreateLambda(MoveTemp(RetryOperation)),
 		FMath::Max(0.1f, TransactionRecoveryRetryIntervalSeconds), false);
+	return true;
 }
 
 void UBuildingManagerSubsystem::PersistBuildingTransactionPhase(const FUniqueNetIdRepl& UserId, const FString& TransactionId, const bool bFinishAfterSave, const FRobotWriteSaveCallback& Callback)
@@ -544,7 +596,7 @@ void UBuildingManagerSubsystem::PersistBuildingTransactionPhase(const FUniqueNet
 		}
 		UE_LOG(LogTemp, Error,
 			TEXT("建筑事务阶段存档持续失败，保持事务锁并等待后台恢复。TransactionId=%s"), *TransactionId);
-		Manager->ScheduleBuildingTransactionRetry([WeakThis, UserId, TransactionId, bFinishAfterSave, Callback]()
+		Manager->ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, UserId, TransactionId, bFinishAfterSave, Callback]()
 		{
 			if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 			{
@@ -575,7 +627,7 @@ void UBuildingManagerSubsystem::PersistAbortedBuildingTransaction(const FString&
 		}
 		UE_LOG(LogTemp, Error,
 			TEXT("建筑事务已回滚但日志清理尚未落盘，保持事务锁并等待后台恢复。TransactionId=%s"), *TransactionId);
-		Manager->ScheduleBuildingTransactionRetry([WeakThis, TransactionId, Callback]()
+		Manager->ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, TransactionId, Callback]()
 		{
 			if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 			{
@@ -606,7 +658,7 @@ void UBuildingManagerSubsystem::PersistCompletedBuildingTransaction(const FStrin
 		}
 		UE_LOG(LogTemp, Error,
 			TEXT("建筑事务已提交但日志清理尚未落盘，保持事务锁并等待后台恢复。TransactionId=%s"), *TransactionId);
-		Manager->ScheduleBuildingTransactionRetry([WeakThis, TransactionId, Callback]()
+		Manager->ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, TransactionId, Callback]()
 		{
 			if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 			{
@@ -708,6 +760,7 @@ void UBuildingManagerSubsystem::CreateBuildingTransactional(const FUniqueNetIdRe
 	Journal.Phase = EBuildingTransactionPhase::Prepared;
 	SaveGame->PendingTransactions.Add(Journal.TransactionId, Journal);
 	ActiveBuildingTransactions.Add(Journal.TransactionId);
+	BuildingTransactionRetryCounts.Remove(Journal.TransactionId);
 
 	const FString TransactionId = Journal.TransactionId;
 	const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
@@ -782,6 +835,7 @@ void UBuildingManagerSubsystem::RemoveBuildingTransactional(const FUniqueNetIdRe
 	Journal.Phase = EBuildingTransactionPhase::Prepared;
 	SaveGame->PendingTransactions.Add(Journal.TransactionId, Journal);
 	ActiveBuildingTransactions.Add(Journal.TransactionId);
+	BuildingTransactionRetryCounts.Remove(Journal.TransactionId);
 
 	const FString TransactionId = Journal.TransactionId;
 	const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
@@ -851,6 +905,7 @@ void UBuildingManagerSubsystem::RecoverPendingTransactions(const FUniqueNetIdRep
 	}
 
 	ActiveBuildingTransactions.Add(NextTransactionId);
+	BuildingTransactionRetryCounts.Remove(NextTransactionId);
 	const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
 	ProcessBuildingTransaction(UserId, NextTransactionId,
 		[WeakThis, UserId, NextTransactionId, Callback](const bool bSucceeded)
@@ -970,7 +1025,7 @@ void UBuildingManagerSubsystem::FinishBuildingRepairTransaction(const FUniqueNet
 			}
 			if (!bFinalized)
 			{
-				Manager->ScheduleBuildingTransactionRetry([WeakThis, UserId, TransactionId, Callback]()
+				Manager->ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, UserId, TransactionId, Callback]()
 				{
 					if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 					{
@@ -1034,7 +1089,7 @@ void UBuildingManagerSubsystem::AbortBuildingRepairTransaction(const FUniqueNetI
 		{
 			if (!bRolledBack)
 			{
-				Manager->ScheduleBuildingTransactionRetry([WeakThis, UserId, TransactionId, Callback]()
+				Manager->ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, UserId, TransactionId, Callback]()
 				{
 					if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 					{
@@ -1104,7 +1159,7 @@ void UBuildingManagerSubsystem::ProcessBuildingTransaction(const FUniqueNetIdRep
 			// Prepared 日志已经持久化后必须保持事务锁。箱子若正处于物品转移提交阶段，
 			// 等转移结束后继续；不能清掉活动标记并留下一个永久阻断交互的待处理日志。
 			const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
-			ScheduleBuildingTransactionRetry([WeakThis, UserId, TransactionId, Callback]()
+			ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, UserId, TransactionId, Callback]()
 			{
 				if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 				{
@@ -1119,7 +1174,7 @@ void UBuildingManagerSubsystem::ProcessBuildingTransaction(const FUniqueNetIdRep
 		{
 			// 合成完成写盘、物品转移或取消写盘尚未结束时保持建筑事务锁，结束后继续。
 			const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
-			ScheduleBuildingTransactionRetry([WeakThis, UserId, TransactionId, Callback]()
+			ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, UserId, TransactionId, Callback]()
 			{
 				if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 				{
@@ -1238,7 +1293,7 @@ void UBuildingManagerSubsystem::ProcessBuildingTransaction(const FUniqueNetIdRep
 			}
 			if (!bInventorySaved)
 			{
-				Manager->ScheduleBuildingTransactionRetry([WeakThis, UserId, TransactionId, Callback]()
+				Manager->ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, UserId, TransactionId, Callback]()
 				{
 					if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 					{
@@ -1292,7 +1347,7 @@ void UBuildingManagerSubsystem::FinishBuildingTransaction(const FUniqueNetIdRepl
 			}
 			if (!bReceiptCleared)
 			{
-				Manager->ScheduleBuildingTransactionRetry([WeakThis, UserId, TransactionId, Callback]()
+				Manager->ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, UserId, TransactionId, Callback]()
 				{
 					if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 					{
@@ -1355,7 +1410,7 @@ void UBuildingManagerSubsystem::AbortCreateBuildingTransaction(const FUniqueNetI
 			}
 			if (!bRolledBack)
 			{
-				Manager->ScheduleBuildingTransactionRetry([WeakThis, TransactionId, Callback, UserId]()
+				Manager->ScheduleBuildingTransactionRetry(TransactionId, Callback, [WeakThis, TransactionId, Callback, UserId]()
 				{
 					if (UBuildingManagerSubsystem* RetryManager = WeakThis.Get())
 					{

@@ -113,6 +113,8 @@ private:
 	void FinishTransfer(UCraftingComponent* Component, const FCraftingTransferJournal& Journal);
 	/** 恢复服务器中断前未完成的容器转移事务。 */
 	void RecoverPendingTransfers();
+	/** 接收者存档暂时不可读时延迟重试转移恢复。 */
+	void SchedulePendingTransferRecovery();
 	/** 持久化被摧毁建筑的合成状态删除结果。 */
 	void SaveRemovedCraftingDataWithRetry(const FString& BuildingUniqueId, bool bWaitForPlayerRepairReceipt);
 	/** 玩家属性已经落盘后清理被摧毁建筑的维修回执。 */
@@ -155,6 +157,8 @@ private:
 	TSet<FString> PersistedRemovedCraftingIds;
 	/** 到期任务检查定时器。 */
 	FTimerHandle CompletionTimer;
+	/** 转移恢复重试定时器。 */
+	FTimerHandle PendingTransferRecoveryTimer;
 	/** 是否已经输出过本次全局配方配置检查结果。 */
 	bool bGlobalConfigurationReported = false;
 	/** 世界合成存档是否正在执行首次异步加载。 */

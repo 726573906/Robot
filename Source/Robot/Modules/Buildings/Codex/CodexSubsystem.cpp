@@ -424,12 +424,17 @@ void UCodexSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	if (bWorldLoadInProgress) return;
 	bWorldLoadInProgress = true;
 	const FUniqueNetIdRepl WorldSaveId;
-	Server_LoadSaveGame(WorldSaveId, [this, WorldSaveId](const bool bLoaded, UBaseSaveGame* SaveObject)
+	Server_LoadSaveGame(WorldSaveId, [this, WorldSaveId](const bool bLoaded,
+		const bool bSaveNotFound, UBaseSaveGame* SaveObject)
 	{
 		bWorldLoadInProgress = false;
-		if (!bLoaded || !Cast<UCodexSaveGame>(SaveObject))
+		if (!bLoaded)
 		{
-			if (!GetSaveGame<UCodexSaveGame>(WorldSaveId)) InitSaveGame(WorldSaveId);
+			EnsureSaveGameAfterLoad(WorldSaveId, bLoaded, bSaveNotFound);
+		}
+		else if (!Cast<UCodexSaveGame>(SaveObject) && !GetSaveGame<UCodexSaveGame>(WorldSaveId))
+		{
+			InitSaveGame(WorldSaveId);
 		}
 		bWorldSaveReady = GetSaveGame<UCodexSaveGame>(WorldSaveId) != nullptr;
 		if (!bWorldSaveReady)

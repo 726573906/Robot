@@ -66,6 +66,7 @@ private:
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	void RecoverPendingOpens();
 	void SchedulePendingOpenRecovery();
+	void SchedulePendingTransferRecovery();
 	void CompletePendingLoads(bool bSucceeded);
 	void GetRandomItems(FName Type, int32 MinItems, int32 MaxItems, int32 RareValue, TArray<FItemData>& Items);
 	UItemConfigDataAsset* GetItemConfigDataAsset();
@@ -77,6 +78,7 @@ private:
 	TSet<FString> RewardReadLockedChestIds;
 	TMap<FString, FString> RewardReadAuthorizedUsers;
 	FTimerHandle PendingOpenRecoveryTimer;
+	FTimerHandle PendingTransferRecoveryTimer;
 	bool bWorldLoadInProgress = false;
 	bool bWorldSaveReady = false;
 	bool bWorldDirty = false;

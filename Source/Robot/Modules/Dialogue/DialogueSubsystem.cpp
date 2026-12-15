@@ -193,7 +193,7 @@ void UDialogueSubsystem::EnsureSaveGame(ARobotPlayerState* PlayerState,
 
 	const TWeakObjectPtr<UDialogueSubsystem> WeakThis(this);
 	Server_LoadSaveGame(UserId,
-		[WeakThis, UserId, Callback](const bool bSucceeded, UBaseSaveGame* LoadedSaveGame)
+		[WeakThis, UserId, Callback](const bool bSucceeded, const bool bSaveNotFound, UBaseSaveGame* LoadedSaveGame)
 		{
 			UDialogueSubsystem* Subsystem = WeakThis.Get();
 			if (!Subsystem)
@@ -201,10 +201,13 @@ void UDialogueSubsystem::EnsureSaveGame(ARobotPlayerState* PlayerState,
 				if (Callback) Callback(nullptr);
 				return;
 			}
-			if ((!bSucceeded || !Cast<UDialogueSaveGame>(LoadedSaveGame))
-				&& !Subsystem->GetSaveGame<UDialogueSaveGame>(UserId))
+			if (!bSucceeded)
 			{
-				// 没有历史文件时从空的个人存档开始；损坏或类型不匹配的存档不会继续复用。
+				// 没有历史文件时从空的个人存档开始；损坏文件先隔离，不会被空档覆盖。
+				Subsystem->EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
+			}
+			else if (!Cast<UDialogueSaveGame>(LoadedSaveGame) && !Subsystem->GetSaveGame<UDialogueSaveGame>(UserId))
+			{
 				Subsystem->InitSaveGame(UserId);
 			}
 			if (Callback) Callback(Subsystem->GetSaveGame<UDialogueSaveGame>(UserId));
@@ -696,10 +699,14 @@ void UDialogueSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 
 void UDialogueSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
-	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, UBaseSaveGame* SaveObject)
+	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded,
+		const bool bSaveNotFound, UBaseSaveGame* SaveObject)
 	{
-		if ((!bSucceeded || !Cast<UDialogueSaveGame>(SaveObject))
-			&& !GetSaveGame<UDialogueSaveGame>(UserId))
+		if (!bSucceeded)
+		{
+			EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
+		}
+		else if (!Cast<UDialogueSaveGame>(SaveObject) && !GetSaveGame<UDialogueSaveGame>(UserId))
 		{
 			InitSaveGame(UserId);
 		}

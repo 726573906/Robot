@@ -15,13 +15,13 @@ void UWorldRegistrySubsystem::Req_LoadWorldRegistry()
 		return;
 	}
 	bLoadInProgress = true;
-	Server_LoadSaveGame(FUniqueNetIdRepl(), [this](const bool bSucceeded, UBaseSaveGame* SaveGame)
+	Server_LoadSaveGame(FUniqueNetIdRepl(), [this](const bool bSucceeded, const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 	{
-		FinishLoad(bSucceeded, SaveGame);
+		FinishLoad(bSucceeded, bSaveNotFound, SaveGame);
 	});
 }
 
-void UWorldRegistrySubsystem::FinishLoad(const bool bSucceeded, UBaseSaveGame* SaveGame)
+void UWorldRegistrySubsystem::FinishLoad(const bool bSucceeded, const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 {
 	bLoadInProgress = false;
 	RegisteredWorlds.Reset();
@@ -32,14 +32,20 @@ void UWorldRegistrySubsystem::FinishLoad(const bool bSucceeded, UBaseSaveGame* S
 		OnWorldRegistryLoaded.Broadcast(true);
 		return;
 	}
-	if (!bSucceeded)
+	if (!bSucceeded && bSaveNotFound)
 	{
-		// 首次运行没有注册表属于正常情况，初始化为空表后即可创建世界。
+		// 首次运行没有注册表属于正常情况；损坏文件必须隔离后停止，不能静默生成空表覆盖。
 		InitSaveGame(FUniqueNetIdRepl());
 		bLoaded = GetSaveGame<UWorldRegistrySaveGame>(FUniqueNetIdRepl()) != nullptr;
 		OnWorldRegistryLoaded.Broadcast(bLoaded);
 		return;
 	}
+	if (!bSucceeded)
+	{
+		QuarantineCorruptSave(FUniqueNetIdRepl());
+		UE_LOG(LogTemp, Error, TEXT("世界注册表存档加载失败，已隔离损坏文件并停止加载，避免覆盖原数据。"));
+	}
+	bLoaded = false;
 	OnWorldRegistryLoaded.Broadcast(false);
 }
 

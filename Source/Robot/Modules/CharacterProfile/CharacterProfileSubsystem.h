@@ -106,7 +106,7 @@ private:
 	/** 注册角色档案在玩家加载、保存和 Ready 阶段的处理函数。 */
 	void BindServer(FSubsystemCollectionBase& Collection);
 	/** 处理本地角色档案异步读取结果。 */
-	void FinishLocalLoad(bool bSucceeded, UBaseSaveGame* SaveGame);
+	void FinishLocalLoad(bool bSucceeded, bool bSaveNotFound, UBaseSaveGame* SaveGame);
 	/** 查找账号对应的控制器，恢复显示名并创建角色 Pawn。 */
 	bool ActivateCharacterOnController(const FUniqueNetIdRepl& UserId,
 		const FRobotCharacterProfile& Profile);

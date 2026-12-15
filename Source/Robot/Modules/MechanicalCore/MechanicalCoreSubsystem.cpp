@@ -27,6 +27,8 @@
 namespace
 {
 	const FName MechanicalCoreSaveParticipant(TEXT("MechanicalCore"));
+	/** 等待机械核心写盘/事务收敛的最长时间，超时后必须给出确定失败回执。 */
+	constexpr double PendingEquipmentResolveTimeoutSeconds = 30.0;
 
 	bool SortCoreBySlot(const FMechanicalCoreData& Left, const FMechanicalCoreData& Right)
 	{
@@ -300,26 +302,41 @@ bool UMechanicalCoreSubsystem::HasPendingEquipmentTransactions(const FUniqueNetI
 }
 
 void UMechanicalCoreSubsystem::ResolvePendingEquipmentTransactions(const FUniqueNetIdRepl& UserId,
-	const FRobotWriteSaveCallback& Callback)
+	const FRobotWriteSaveCallback& Callback, const double DeadlineSeconds)
 {
+	const double EffectiveDeadline = DeadlineSeconds > 0.0
+		? DeadlineSeconds : FPlatformTime::Seconds() + PendingEquipmentResolveTimeoutSeconds;
+	const auto RetryOrFail = [this, UserId, Callback, EffectiveDeadline]()
+	{
+		if (FPlatformTime::Seconds() >= EffectiveDeadline)
+		{
+			UE_LOG(LogTemp, Error, TEXT("机械核心装备事务等待超时，停止逐帧重试。UserId=%s"), *UserId.ToString());
+			if (Callback) Callback(false);
+			return;
+		}
+		UWorld* World = GetWorld();
+		if (!World)
+		{
+			if (Callback) Callback(false);
+			return;
+		}
+		const TWeakObjectPtr<UMechanicalCoreSubsystem> WeakThis(this);
+		World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda(
+			[WeakThis, UserId, Callback, EffectiveDeadline]()
+			{
+				if (UMechanicalCoreSubsystem* Subsystem = WeakThis.Get())
+				{
+					Subsystem->ResolvePendingEquipmentTransactions(UserId, Callback, EffectiveDeadline);
+				}
+				else if (Callback)
+				{
+					Callback(false);
+				}
+			}));
+	};
 	if (ActiveCoreDamageSaves.Contains(RobotPlayerIdentity::MakeKey(UserId)))
 	{
-		if (UWorld* World = GetWorld())
-		{
-			const TWeakObjectPtr<UMechanicalCoreSubsystem> WeakThis(this);
-			World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda(
-				[WeakThis, UserId, Callback]()
-				{
-					if (UMechanicalCoreSubsystem* Subsystem = WeakThis.Get())
-					{
-						Subsystem->ResolvePendingEquipmentTransactions(UserId, Callback);
-					}
-				}));
-		}
-		else if (Callback)
-		{
-			Callback(false);
-		}
+		RetryOrFail();
 		return;
 	}
 	const FString ActivePrefix = RobotPlayerIdentity::MakeKey(UserId) + TEXT("|");
@@ -327,22 +344,7 @@ void UMechanicalCoreSubsystem::ResolvePendingEquipmentTransactions(const FUnique
 	{
 		if (ActiveTransaction.StartsWith(ActivePrefix))
 		{
-			if (UWorld* World = GetWorld())
-			{
-				const TWeakObjectPtr<UMechanicalCoreSubsystem> WeakThis(this);
-				World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda(
-					[WeakThis, UserId, Callback]()
-					{
-						if (UMechanicalCoreSubsystem* Subsystem = WeakThis.Get())
-						{
-							Subsystem->ResolvePendingEquipmentTransactions(UserId, Callback);
-						}
-					}));
-			}
-			else if (Callback)
-			{
-				Callback(false);
-			}
+			RetryOrFail();
 			return;
 		}
 	}

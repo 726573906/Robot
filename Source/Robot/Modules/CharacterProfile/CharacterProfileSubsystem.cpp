@@ -138,17 +138,17 @@ void UCharacterProfileSubsystem::Req_LoadCharacterProfile()
 	const uint64 RequestGeneration = ++LocalProfileRequestGeneration;
 	const TWeakObjectPtr<UCharacterProfileSubsystem> WeakThis(this);
 	Server_LoadSaveGame(UserId, [WeakThis, RequestGeneration](const bool bSucceeded,
-		UBaseSaveGame* SaveGame)
+		const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 	{
 		if (UCharacterProfileSubsystem* Subsystem = WeakThis.Get();
 			Subsystem && Subsystem->LocalProfileRequestGeneration == RequestGeneration)
 		{
-			Subsystem->FinishLocalLoad(bSucceeded, SaveGame);
+			Subsystem->FinishLocalLoad(bSucceeded, bSaveNotFound, SaveGame);
 		}
 	});
 }
 
-void UCharacterProfileSubsystem::FinishLocalLoad(const bool bSucceeded, UBaseSaveGame* SaveGame)
+void UCharacterProfileSubsystem::FinishLocalLoad(const bool bSucceeded, const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 {
 	if (const UCharacterProfileSaveGame* CharacterSave = Cast<UCharacterProfileSaveGame>(SaveGame))
 	{
@@ -165,9 +165,8 @@ void UCharacterProfileSubsystem::FinishLocalLoad(const bool bSucceeded, UBaseSav
 	if (!bSucceeded)
 	{
 		const FUniqueNetIdRepl UserId = Client_GetPlatformUserId();
-		if (UserId.IsValid())
+		if (UserId.IsValid() && EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound))
 		{
-			InitSaveGame(UserId);
 			LocalProfile = FRobotCharacterProfile();
 			LocalProfileState = ERobotCharacterProfileState::Ready;
 			OnCharacterProfileLoaded.Broadcast(true, false, LocalProfile);
@@ -432,7 +431,8 @@ bool UCharacterProfileSubsystem::ActivateCharacterOnController(const FUniqueNetI
 
 void UCharacterProfileSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
-	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, UBaseSaveGame* SaveGame)
+	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded,
+		const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 	{
 		FRobotCharacterProfile ExistingProfile;
 		if (bSucceeded && Server_GetCharacterProfile(UserId, ExistingProfile))
@@ -463,8 +463,15 @@ void UCharacterProfileSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserI
 		}
 		if (!bSucceeded)
 		{
-			// 没有角色档案时先创建空存档对象，随后才允许使用暂存名称首次登记。
-			InitSaveGame(UserId);
+			// 没有角色档案时创建空存档；文件存在但损坏时隔离并停止，避免覆盖原数据。
+			if (!EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound))
+			{
+				if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+				{
+					Server->CompletePlayerLoad(UserId, CharacterProfileSaveParticipant, false);
+				}
+				return;
+			}
 		}
 		const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
 		FText ProposedName;

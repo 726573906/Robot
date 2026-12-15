@@ -31,6 +31,7 @@ struct ROBOT_API FRobotSaveId
 };
 
 using FRobotLoadSaveCallback = TFunction<void(bool bWasSuccessful, UBaseSaveGame* InSaveGame)>;
+using FRobotLoadSaveDetailedCallback = TFunction<void(bool bWasSuccessful, bool bSaveNotFound, UBaseSaveGame* InSaveGame)>;
 using FRobotWriteSaveCallback = TFunction<void(bool bWasSuccessful)>;
 using FRobotLocalWriteCallback = TFunction<void(bool bWasSuccessful, bool bRevisionConflict)>;
 
@@ -90,6 +91,9 @@ public:
 	virtual void Deinitialize() override;
 
 	void Server_LoadSaveGame(const FUniqueNetIdRepl& UserId, FRobotLoadSaveCallback Callback);
+	void Server_LoadSaveGame(const FUniqueNetIdRepl& UserId, FRobotLoadSaveDetailedCallback Callback);
+	/** 隔离损坏存档文件，避免下次启动时把空存档覆盖到原路径。 */
+	bool QuarantineCorruptSave(const FUniqueNetIdRepl& UserId, const FString& SlotName = FString());
 	void Server_SaveSaveGame(const FUniqueNetIdRepl& UserId, UBaseSaveGame* InSaveGame, const FRobotWriteSaveCallback& OnSaveComplete);
 	void ServerSaveGame(const FUniqueNetIdRepl& UserId);
 	void ServerSaveGame(const FUniqueNetIdRepl& UserId, const FRobotWriteSaveCallback& OnSaveComplete);
@@ -111,14 +115,16 @@ protected:
 	virtual FString GetSlotName() const;
 	virtual TSubclassOf<UBaseSaveGame> GetSaveGameClass();
 	void InitSaveGame(const FUniqueNetIdRepl& UserId);
+	/** 加载失败时区分首次运行与损坏文件；返回是否可继续使用存档。 */
+	bool EnsureSaveGameAfterLoad(const FUniqueNetIdRepl& UserId, bool bSucceeded, bool bSaveNotFound);
 	virtual void Init(const FUniqueNetIdRepl& UserId);
 
 private:
 	void OnLoadGameComplete(bool bWasSuccessful, const FUniqueNetId& UserId, const FString& FileName);
 	void OnSaveGameComplete(bool bWasSuccessful, const FUniqueNetId& UserId, const FString& FileName);
 	void LoadLocalSave(const FUniqueNetIdRepl& UserId, const FString& SlotName, const FString& Key,
-		const FRobotSaveCandidate* CloudCandidate = nullptr);
-	void FinishLoad(const FString& Key, bool bWasSuccessful, UBaseSaveGame* SaveGame);
+		const FRobotSaveCandidate* CloudCandidate = nullptr, bool bCloudFileFound = false);
+	void FinishLoad(const FString& Key, bool bWasSuccessful, bool bSaveNotFound, UBaseSaveGame* SaveGame);
 	bool BuildSaveData(UBaseSaveGame* SaveGame, TArray<uint8>& OutData) const;
 	FRobotSaveCandidate ParseSaveData(const TArray<uint8>& Data) const;
 	bool MigrateAndValidateSave(UBaseSaveGame* SaveGame) const;
@@ -162,6 +168,7 @@ private:
 	FDelegateHandle OnLoadGameCompleteDelegateHandle;
 	FDelegateHandle OnSaveGameCompleteDelegateHandle;
 	TMap<FString, TArray<FRobotLoadSaveCallback>> LoadHandlers;
+	TMap<FString, TArray<FRobotLoadSaveDetailedCallback>> DetailedLoadHandlers;
 	TMap<FString, FRobotPendingCloudWrite> PendingCloudWrites;
 	TSet<FString> TimedOutCloudWriteKeys;
 	TMap<FString, FRobotPendingLocalWrites> PendingLocalWrites;

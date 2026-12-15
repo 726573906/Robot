@@ -408,7 +408,16 @@ bool UPlayerStateSubsystem::BeginRewardReadLock(UBaseStorageComponent* StorageCo
 	{
 		return false;
 	}
-	RewardReadAuthorizedStorageUsers.Remove(LockKey);
+	FStorageItemDatas StorageData;
+	if (SaveGame->GetStorageData(StorageComponent->GetID(), StorageData)
+		&& !StorageData.RewardReadAuthorizedUserKey.IsEmpty())
+	{
+		RewardReadAuthorizedStorageUsers.Add(LockKey, StorageData.RewardReadAuthorizedUserKey);
+	}
+	else
+	{
+		RewardReadAuthorizedStorageUsers.Remove(LockKey);
+	}
 	RewardReadLockedStorageKeys.Add(LockKey);
 	return true;
 }
@@ -426,7 +435,35 @@ bool UPlayerStateSubsystem::CompleteRewardRead(UBaseStorageComponent* StorageCom
 	{
 		return false;
 	}
+	const FUniqueNetIdRepl StorageSaveId = StorageComponent->Server_GetStorageSaveId();
+	UDeathDropSaveGame* SaveGame = GetSaveGame<UDeathDropSaveGame>(StorageSaveId);
+	FStorageItemDatas StorageData;
+	if (!SaveGame || !SaveGame->GetStorageData(StorageComponent->GetID(), StorageData))
+	{
+		return false;
+	}
+	const FString* ExistingKey = RewardReadAuthorizedStorageUsers.Find(LockKey);
+	const FString StoredKey = ExistingKey && !ExistingKey->IsEmpty()
+		? *ExistingKey : StorageData.RewardReadAuthorizedUserKey;
+	if (!StoredKey.IsEmpty() && !RobotPlayerIdentity::MatchesStoredKey(StoredKey, UserId))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("拒绝非首次读条玩家夺取垃圾堆领取权：Storage=%s"), *LockKey);
+		return false;
+	}
 	RewardReadAuthorizedStorageUsers.Add(LockKey, UserKey);
+	Server_UpdateBuildingStorage(StorageComponent,
+		[UserKey](FStorageItemDatas& Data)
+		{
+			Data.RewardReadAuthorizedUserKey = UserKey;
+			return true;
+		},
+		[LockKey](const bool bSaved)
+		{
+			if (!bSaved)
+			{
+				UE_LOG(LogTemp, Error, TEXT("垃圾堆领取授权落盘失败，授权仅在本进程有效：Storage=%s"), *LockKey);
+			}
+		});
 	return true;
 }
 
@@ -504,8 +541,11 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 	}
 	if (!SourceStorage.GarbagePileId.IsEmpty())
 	{
-		const FString* AuthorizedUser = RewardReadAuthorizedStorageUsers.Find(RuntimeKey);
-		if (!AuthorizedUser || !RobotPlayerIdentity::MatchesStoredKey(*AuthorizedUser, PickerUserId))
+		const FString* RuntimeAuthorizedUser = RewardReadAuthorizedStorageUsers.Find(RuntimeKey);
+		if (SourceStorage.RewardReadAuthorizedUserKey.IsEmpty()
+			|| !RobotPlayerIdentity::MatchesStoredKey(SourceStorage.RewardReadAuthorizedUserKey, PickerUserId)
+			|| (RuntimeAuthorizedUser
+				&& !RobotPlayerIdentity::MatchesStoredKey(*RuntimeAuthorizedUser, PickerUserId)))
 		{
 			return false;
 		}
@@ -955,10 +995,6 @@ bool UPlayerStateSubsystem::Server_UpdateBuildingStorage(UBaseStorageComponent* 
 			}
 			Subsystem->DeathDropMap.Add(RuntimeKey, Updated);
 			SyncStorageComponents(Subsystem->GetWorld(), WorldSaveId, Updated);
-			if (!Updated.GarbagePileId.IsEmpty())
-			{
-				Subsystem->RewardReadAuthorizedStorageUsers.Remove(RuntimeKey);
-			}
 			if (Callback) Callback(true);
 		});
 	return true;
@@ -1641,9 +1677,17 @@ void UPlayerStateSubsystem::FinishStorageTransfer(const FUniqueNetIdRepl& Storag
 	{
 		return;
 	}
-	if (!bStorageRemoved && IsValid(StorageComponent))
+	const bool bClearRewardAuthorization = bStorageRemoved || UpdatedStorage.ItemDatas.IsEmpty() || Journal.bDeposit;
+	if (bClearRewardAuthorization)
 	{
-		StorageComponent->Server_PrepareStorageDataAfterTransfer(UpdatedStorage, Journal);
+		UpdatedStorage.RewardReadAuthorizedUserKey.Empty();
+	}
+	if (!bStorageRemoved)
+	{
+		if (IsValid(StorageComponent))
+		{
+			StorageComponent->Server_PrepareStorageDataAfterTransfer(UpdatedStorage, Journal);
+		}
 		SourceSave->SetItemDatas(UpdatedStorage);
 	}
 	CommittingStorageKeys.Add(RuntimeKey);
@@ -1741,11 +1785,19 @@ void UPlayerStateSubsystem::RecoverPendingStorageTransfer(const FUniqueNetIdRepl
 		}
 		TWeakObjectPtr<UPlayerStateSubsystem> WeakThis(this);
 		Inventory->Server_LoadSaveGame(Journal.RecipientUserId,
-			[WeakThis, StorageSaveId, Journal](const bool bLoaded, UBaseSaveGame*)
+			[WeakThis, StorageSaveId, Journal](const bool bLoaded, const bool bSaveNotFound, UBaseSaveGame*)
 			{
 				UPlayerStateSubsystem* Subsystem = WeakThis.Get();
 				if (!Subsystem)
 				{
+					return;
+				}
+				if (!bLoaded && !bSaveNotFound)
+				{
+					// 接收者存档只是暂时加载失败，不能据此判定物品未入包；保留日志等待下次登录恢复。
+					UE_LOG(LogTemp, Warning,
+						TEXT("储物转移恢复时接收者存档加载失败，保留日志等待恢复。Storage=%d Transfer=%s"),
+						Journal.StorageId, *Journal.TransferId);
 					return;
 				}
 				UDeathDropSaveGame* CurrentSourceSave = Subsystem->GetSaveGame<UDeathDropSaveGame>(StorageSaveId);
@@ -1821,27 +1873,31 @@ void UPlayerStateSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 void UPlayerStateSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
 	const FUniqueNetIdRepl WorldSaveId;
-	Server_LoadSaveGame(WorldSaveId, [this, UserId, WorldSaveId](const bool bWorldLoaded, UBaseSaveGame* WorldSaveGame)
+	Server_LoadSaveGame(WorldSaveId, [this, UserId, WorldSaveId](const bool bWorldLoaded,
+		const bool bSaveNotFound, UBaseSaveGame* WorldSaveGame)
 	{
-		if (!bWorldLoaded || !Cast<UDeathDropSaveGame>(WorldSaveGame))
+		if (!bWorldLoaded)
 		{
-			if (!GetSaveGame<UDeathDropSaveGame>(WorldSaveId))
-			{
-				InitSaveGame(WorldSaveId);
-			}
+			EnsureSaveGameAfterLoad(WorldSaveId, bWorldLoaded, bSaveNotFound);
+		}
+		else if (!Cast<UDeathDropSaveGame>(WorldSaveGame) && !GetSaveGame<UDeathDropSaveGame>(WorldSaveId))
+		{
+			InitSaveGame(WorldSaveId);
 		}
 		Init(WorldSaveId);
 		RecoverPendingDeathDropCreations(WorldSaveId);
 		RecoverPendingStorageTransfer(WorldSaveId);
 
-		Server_LoadSaveGame(UserId, [this, UserId](const bool bPlayerLoaded, UBaseSaveGame* PlayerSaveGame)
+		Server_LoadSaveGame(UserId, [this, UserId](const bool bPlayerLoaded,
+			const bool bSaveNotFound, UBaseSaveGame* PlayerSaveGame)
 		{
-			if (!bPlayerLoaded || !Cast<UDeathDropSaveGame>(PlayerSaveGame))
+			if (!bPlayerLoaded)
 			{
-				if (!GetSaveGame<UDeathDropSaveGame>(UserId))
-				{
-					InitSaveGame(UserId);
-				}
+				EnsureSaveGameAfterLoad(UserId, bPlayerLoaded, bSaveNotFound);
+			}
+			else if (!Cast<UDeathDropSaveGame>(PlayerSaveGame) && !GetSaveGame<UDeathDropSaveGame>(UserId))
+			{
+				InitSaveGame(UserId);
 			}
 			Init(UserId);
 			if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())

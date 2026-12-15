@@ -26,6 +26,8 @@ struct FTreasureChestTransferJournal
 	UPROPERTY()
 	int32 Value = 0;
 	UPROPERTY()
+	TMap<FGameplayTag, float> AttributeValues;
+	UPROPERTY()
 	FUniqueNetIdRepl RecipientUserId;
 	UPROPERTY()
 	bool bDeposit = false;
@@ -91,10 +93,18 @@ public:
 
 	void SetChestData(const FTreasureChestData& TreasureChestData)
 	{
-		if (!TreasureChestData.UniqueId.IsEmpty())
+		if (TreasureChestData.UniqueId.IsEmpty())
 		{
-			TreasureChestMap.Add(TreasureChestData.UniqueId, TreasureChestData);
+			return;
 		}
+		FTreasureChestData Updated = TreasureChestData;
+		if (const FTreasureChestData* Existing = TreasureChestMap.Find(Updated.UniqueId);
+			Existing && !Existing->RewardReadAuthorizedUserKey.IsEmpty()
+			&& Updated.RewardReadAuthorizedUserKey.IsEmpty() && !Updated.bDepleted)
+		{
+			Updated.RewardReadAuthorizedUserKey = Existing->RewardReadAuthorizedUserKey;
+		}
+		TreasureChestMap.Add(Updated.UniqueId, Updated);
 	}
 
 	bool RemoveChestData(const FString& UniqueId)
@@ -121,7 +131,9 @@ public:
 			const FItemData* SourceItem = ChestData->ItemDatas.FindByPredicate([&Journal](const FItemData& Item)
 			{
 				return Item.Slot == Journal.SourceSlot
-					&& Item.ItemId.Equals(Journal.ItemId, ESearchCase::CaseSensitive);
+					&& Item.ItemId.Equals(Journal.ItemId, ESearchCase::CaseSensitive)
+					&& Item.Value == Journal.Value
+					&& Item.AttributeValues.OrderIndependentCompareEqual(Journal.AttributeValues);
 			});
 			if (!SourceItem || SourceItem->Count < Journal.Count)
 			{
@@ -233,6 +245,7 @@ public:
 				FItemData& TargetItem = ChestData->ItemDatas[TargetIndex];
 				if (!TargetItem.ItemId.Equals(Journal->ItemId, ESearchCase::CaseSensitive)
 					|| TargetItem.Value != Journal->Value
+					|| !TargetItem.AttributeValues.OrderIndependentCompareEqual(Journal->AttributeValues)
 					|| Journal->Count > MAX_int64 - TargetItem.Count)
 				{
 					return false;
@@ -246,6 +259,7 @@ public:
 				NewItem.ItemId = Journal->ItemId;
 				NewItem.Count = Journal->Count;
 				NewItem.Value = Journal->Value;
+				NewItem.AttributeValues = Journal->AttributeValues;
 				ChestData->ItemDatas.Add(NewItem);
 			}
 			ChestData->bDepleted = false;

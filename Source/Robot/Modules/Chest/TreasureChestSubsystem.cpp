@@ -56,6 +56,7 @@ void UTreasureChestSubsystem::Deinitialize()
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(PendingOpenRecoveryTimer);
+		World->GetTimerManager().ClearTimer(PendingTransferRecoveryTimer);
 	}
 	RegisteredChests.Empty();
 	PendingLoadPlayers.Empty();
@@ -135,15 +136,17 @@ void UTreasureChestSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	}
 	bWorldLoadInProgress = true;
 	const FUniqueNetIdRepl WorldSaveId;
-	Server_LoadSaveGame(WorldSaveId, [this, WorldSaveId](const bool bWasSuccessful, UBaseSaveGame* InSaveGame)
+	Server_LoadSaveGame(WorldSaveId, [this, WorldSaveId](const bool bWasSuccessful,
+		const bool bSaveNotFound, UBaseSaveGame* InSaveGame)
 	{
 		bWorldLoadInProgress = false;
-		if (!bWasSuccessful || !Cast<UTreasureChestSaveGame>(InSaveGame))
+		if (!bWasSuccessful)
 		{
-			if (!GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
-			{
-				InitSaveGame(WorldSaveId);
-			}
+			EnsureSaveGameAfterLoad(WorldSaveId, bWasSuccessful, bSaveNotFound);
+		}
+		else if (!Cast<UTreasureChestSaveGame>(InSaveGame) && !GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+		{
+			InitSaveGame(WorldSaveId);
 		}
 		bWorldSaveReady = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId) != nullptr;
 		if (bWorldSaveReady)
@@ -325,7 +328,15 @@ bool UTreasureChestSubsystem::BeginRewardReadLock(const FString& ChestId)
 	{
 		return false;
 	}
-	RewardReadAuthorizedUsers.Remove(ChestId);
+	FTreasureChestData ChestData;
+	if (SaveGame->GetChestData(ChestId, ChestData) && !ChestData.RewardReadAuthorizedUserKey.IsEmpty())
+	{
+		RewardReadAuthorizedUsers.Add(ChestId, ChestData.RewardReadAuthorizedUserKey);
+	}
+	else
+	{
+		RewardReadAuthorizedUsers.Remove(ChestId);
+	}
 	RewardReadLockedChestIds.Add(ChestId);
 	return true;
 }
@@ -341,7 +352,31 @@ bool UTreasureChestSubsystem::CompleteRewardRead(const FString& ChestId, const F
 	{
 		return false;
 	}
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	FTreasureChestData ChestData;
+	if (!SaveGame || !SaveGame->GetChestData(ChestId, ChestData))
+	{
+		return false;
+	}
+	const FString* ExistingKey = RewardReadAuthorizedUsers.Find(ChestId);
+	const FString StoredKey = ExistingKey && !ExistingKey->IsEmpty()
+		? *ExistingKey : ChestData.RewardReadAuthorizedUserKey;
+	if (!StoredKey.IsEmpty() && !RobotPlayerIdentity::MatchesStoredKey(StoredKey, UserId))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("拒绝非首次读条玩家夺取宝箱领取权：Chest=%s"), *ChestId);
+		return false;
+	}
 	RewardReadAuthorizedUsers.Add(ChestId, UserKey);
+	ChestData.RewardReadAuthorizedUserKey = UserKey;
+	SaveGame->SetChestData(ChestData);
+	Server_SaveSaveGame(WorldSaveId, SaveGame, [ChestId](const bool bSaved)
+	{
+		if (!bSaved)
+		{
+			UE_LOG(LogTemp, Error, TEXT("宝箱领取授权落盘失败，授权仅在本进程有效：Chest=%s"), *ChestId);
+		}
+	});
 	return true;
 }
 
@@ -404,11 +439,6 @@ bool UTreasureChestSubsystem::Server_TakeItem(UTreasureChestComponent* TreasureC
 	{
 		return false;
 	}
-	const FString* AuthorizedUser = RewardReadAuthorizedUsers.Find(ChestId);
-	if (!AuthorizedUser || !RobotPlayerIdentity::MatchesStoredKey(*AuthorizedUser, PickerUserId))
-	{
-		return false;
-	}
 	FTreasureChestTransferJournal ExistingJournal;
 	if (SourceSave->GetPendingTransfer(ChestId, ExistingJournal))
 	{
@@ -416,6 +446,13 @@ bool UTreasureChestSubsystem::Server_TakeItem(UTreasureChestComponent* TreasureC
 	}
 	FTreasureChestData SourceData;
 	if (!SourceSave->GetChestData(ChestId, SourceData) || !SourceData.bOpened || SourceData.bDepleted)
+	{
+		return false;
+	}
+	const FString* RuntimeAuthorizedUser = RewardReadAuthorizedUsers.Find(ChestId);
+	if (SourceData.RewardReadAuthorizedUserKey.IsEmpty()
+		|| !RobotPlayerIdentity::MatchesStoredKey(SourceData.RewardReadAuthorizedUserKey, PickerUserId)
+		|| (RuntimeAuthorizedUser && !RobotPlayerIdentity::MatchesStoredKey(*RuntimeAuthorizedUser, PickerUserId)))
 	{
 		return false;
 	}
@@ -448,6 +485,7 @@ bool UTreasureChestSubsystem::Server_TakeItem(UTreasureChestComponent* TreasureC
 	Journal.ItemId = SourceItem->ItemId;
 	Journal.Count = Count;
 	Journal.Value = SourceItem->Value;
+	Journal.AttributeValues = SourceItem->AttributeValues;
 	Journal.RecipientUserId = PickerUserId;
 	if (!SourceSave->BeginTransfer(Journal))
 	{
@@ -485,6 +523,7 @@ bool UTreasureChestSubsystem::Server_TakeItem(UTreasureChestComponent* TreasureC
 			TransferItem.ItemId = Journal.ItemId;
 			TransferItem.Count = Journal.Count;
 			TransferItem.Value = Journal.Value;
+			TransferItem.AttributeValues = Journal.AttributeValues;
 			Inventory->ApplyStorageTransfer(Journal.RecipientUserId, Journal.TransferId, Journal.TargetSlot, TransferItem,
 				[WeakThis, WeakChest, WorldSaveId, Journal, TransferItem](const bool bInventorySaved)
 				{
@@ -548,6 +587,11 @@ bool UTreasureChestSubsystem::Server_OpenChest(UTreasureChestComponent* Treasure
 	}
 	if (ChestData.bOpened)
 	{
+		if (!ChestData.RewardReadAuthorizedUserKey.IsEmpty()
+			&& !RobotPlayerIdentity::MatchesStoredKey(ChestData.RewardReadAuthorizedUserKey, PickerUserId))
+		{
+			return false;
+		}
 		if (Callback) Callback(true);
 		return true;
 	}
@@ -717,6 +761,17 @@ bool UTreasureChestSubsystem::Server_PutItem(UTreasureChestComponent* TreasureCh
 	{
 		return false;
 	}
+	const FItemData* ExistingChestItem = SourceData.ItemDatas.FindByPredicate([StorageSlot](const FItemData& Item)
+	{
+		return Item.Slot == StorageSlot;
+	});
+	if (ExistingChestItem
+		&& (!ExistingChestItem->ItemId.Equals(SourceItem->ItemId, ESearchCase::CaseSensitive)
+			|| ExistingChestItem->Value != SourceItem->Value
+			|| !ExistingChestItem->AttributeValues.OrderIndependentCompareEqual(SourceItem->AttributeValues)))
+	{
+		return false;
+	}
 
 	FTreasureChestTransferJournal Journal;
 	Journal.TransferId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
@@ -726,6 +781,7 @@ bool UTreasureChestSubsystem::Server_PutItem(UTreasureChestComponent* TreasureCh
 	Journal.ItemId = SourceItem->ItemId;
 	Journal.Count = Count;
 	Journal.Value = SourceItem->Value;
+	Journal.AttributeValues = SourceItem->AttributeValues;
 	Journal.RecipientUserId = PickerUserId;
 	Journal.bDeposit = true;
 	if (!SourceSave->BeginTransfer(Journal))
@@ -759,8 +815,14 @@ bool UTreasureChestSubsystem::Server_PutItem(UTreasureChestComponent* TreasureCh
 				Subsystem->Server_SaveSaveGame(WorldSaveId, CurrentSource, FRobotWriteSaveCallback());
 				return;
 			}
+			FItemData InventoryDeduction;
+			InventoryDeduction.Slot = Journal.SourceSlot;
+			InventoryDeduction.ItemId = Journal.ItemId;
+			InventoryDeduction.Count = -Journal.Count;
+			InventoryDeduction.Value = Journal.Value;
+			InventoryDeduction.AttributeValues = Journal.AttributeValues;
 			Inventory->ApplyInventoryTransaction(Journal.RecipientUserId, Journal.TransferId, Journal.SourceSlot,
-				Journal.ItemId, -Journal.Count, Journal.Value,
+				InventoryDeduction,
 				[WeakThis, WeakChest, WorldSaveId, Journal](const bool bInventorySaved)
 				{
 					UTreasureChestSubsystem* InnerSubsystem = WeakThis.Get();
@@ -800,6 +862,11 @@ void UTreasureChestSubsystem::FinishTransfer(UTreasureChestComponent* TreasureCh
 		|| !SourceSave->CommitPendingTransfer(Journal.ChestId, Journal.TransferId, UpdatedData))
 	{
 		return;
+	}
+	if (UpdatedData.bDepleted || Journal.bDeposit)
+	{
+		UpdatedData.RewardReadAuthorizedUserKey.Empty();
+		SourceSave->SetChestData(UpdatedData);
 	}
 	CommittingChestIds.Add(Journal.ChestId);
 	TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
@@ -981,8 +1048,23 @@ void UTreasureChestSubsystem::SchedulePendingOpenRecovery()
 		&UTreasureChestSubsystem::RecoverPendingOpens, 1.0f, false);
 }
 
+void UTreasureChestSubsystem::SchedulePendingTransferRecovery()
+{
+	UWorld* World = GetWorld();
+	if (!World || World->GetTimerManager().IsTimerActive(PendingTransferRecoveryTimer))
+	{
+		return;
+	}
+	World->GetTimerManager().SetTimer(PendingTransferRecoveryTimer, this,
+		&UTreasureChestSubsystem::RecoverPendingTransfers, 1.0f, false);
+}
+
 void UTreasureChestSubsystem::RecoverPendingTransfers()
 {
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(PendingTransferRecoveryTimer);
+	}
 	const FUniqueNetIdRepl WorldSaveId;
 	UTreasureChestSaveGame* SourceSave = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
 	UInventorySubsystem* Inventory = GetGameInstance()->GetSubsystem<UInventorySubsystem>();
@@ -999,11 +1081,20 @@ void UTreasureChestSubsystem::RecoverPendingTransfers()
 		}
 		TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
 		Inventory->Server_LoadSaveGame(Journal.RecipientUserId,
-			[WeakThis, WorldSaveId, Journal](const bool bLoaded, UBaseSaveGame*)
+			[WeakThis, WorldSaveId, Journal](const bool bLoaded, const bool bSaveNotFound, UBaseSaveGame*)
 			{
 				UTreasureChestSubsystem* Subsystem = WeakThis.Get();
 				if (!Subsystem)
 				{
+					return;
+				}
+				if (!bLoaded && !bSaveNotFound)
+				{
+					// 接收者存档只是暂时加载失败，不能据此判定物品未入包，保留源日志等待重试。
+					UE_LOG(LogTemp, Warning,
+						TEXT("宝箱转移恢复时接收者存档加载失败，保留日志等待重试。Chest=%s Transfer=%s"),
+						*Journal.ChestId, *Journal.TransferId);
+					Subsystem->SchedulePendingTransferRecovery();
 					return;
 				}
 				UTreasureChestSaveGame* CurrentSource = Subsystem->GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);

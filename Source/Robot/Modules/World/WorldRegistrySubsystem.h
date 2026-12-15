@@ -52,7 +52,7 @@ protected:
 
 private:
 	/** 处理注册表异步读取，并在没有存档时初始化空注册表。 */
-	void FinishLoad(bool bSucceeded, UBaseSaveGame* SaveGame);
+	void FinishLoad(bool bSucceeded, bool bSaveNotFound, UBaseSaveGame* SaveGame);
 	/** 当前内存中的权威服务世界注册列表。 */
 	TArray<FRobotWorldInfo> RegisteredWorlds;
 	/** 是否已经获得可用注册表，包含首次初始化出的空表。 */

@@ -73,6 +73,7 @@ void UCraftingSubsystem::Deinitialize()
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(CompletionTimer);
+		World->GetTimerManager().ClearTimer(PendingTransferRecoveryTimer);
 	}
 	RegisteredComponents.Empty();
 	PendingRegistrationComponents.Empty();
@@ -1658,6 +1659,10 @@ void UCraftingSubsystem::FinishTransfer(UCraftingComponent* Component, const FCr
 
 void UCraftingSubsystem::RecoverPendingTransfers()
 {
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(PendingTransferRecoveryTimer);
+	}
 	const FUniqueNetIdRepl WorldSaveId;
 	UCraftingSaveGame* SaveGame = GetSaveGame<UCraftingSaveGame>(WorldSaveId);
 	UInventorySubsystem* Inventory = GetGameInstance()->GetSubsystem<UInventorySubsystem>();
@@ -1673,11 +1678,20 @@ void UCraftingSubsystem::RecoverPendingTransfers()
 		}
 		const TWeakObjectPtr<UCraftingSubsystem> WeakThis(this);
 		Inventory->Server_LoadSaveGame(Journal.PlayerUserId,
-			[WeakThis, WorldSaveId, Journal](const bool bLoaded, UBaseSaveGame*)
+			[WeakThis, WorldSaveId, Journal](const bool bLoaded, const bool bSaveNotFound, UBaseSaveGame*)
 			{
 				UCraftingSubsystem* Subsystem = WeakThis.Get();
 				if (!Subsystem)
 				{
+					return;
+				}
+				if (!bLoaded && !bSaveNotFound)
+				{
+					// 接收者存档只是暂时加载失败，不能据此判定物品未入包，保留源日志等待重试。
+					UE_LOG(LogTemp, Warning,
+						TEXT("合成容器转移恢复时接收者存档加载失败，保留日志等待重试。Building=%s Transfer=%s"),
+						*Journal.BuildingUniqueId, *Journal.TransferId);
+					Subsystem->SchedulePendingTransferRecovery();
 					return;
 				}
 				UCraftingSaveGame* CurrentSave = Subsystem->GetSaveGame<UCraftingSaveGame>(WorldSaveId);
@@ -1700,6 +1714,17 @@ void UCraftingSubsystem::RecoverPendingTransfers()
 				}
 			});
 	}
+}
+
+void UCraftingSubsystem::SchedulePendingTransferRecovery()
+{
+	UWorld* World = GetWorld();
+	if (!World || World->GetTimerManager().IsTimerActive(PendingTransferRecoveryTimer))
+	{
+		return;
+	}
+	World->GetTimerManager().SetTimer(PendingTransferRecoveryTimer, this,
+		&UCraftingSubsystem::RecoverPendingTransfers, 1.0f, false);
 }
 
 bool UCraftingSubsystem::Server_CheckBuildingCraftingRemoval(const FString& BuildingUniqueId,

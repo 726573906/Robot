@@ -160,7 +160,8 @@ private:
 	/** 持久化已完成事务日志的移除。 */
 	void PersistCompletedBuildingTransaction(const FString& TransactionId, const FRobotWriteSaveCallback& Callback);
 	/** 延迟重试需要保持事务锁的建筑操作。 */
-	void ScheduleBuildingTransactionRetry(TFunction<void()> RetryOperation) const;
+	bool ScheduleBuildingTransactionRetry(const FString& TransactionId,
+		const FRobotWriteSaveCallback& FailureCallback, TFunction<void()> RetryOperation);
 	/** 按配置次数重试建筑世界存档写入。 */
 	void SaveBuildingsWithRetry(const FRobotWriteSaveCallback& Callback, int32 RemainingRetries = -1);
 	/** 清空当前世界全部运行时建筑索引和 Actor。 */
@@ -268,6 +269,8 @@ private:
 	TMap<FString, FUniqueNetIdRepl> PendingTransactionRecoveryUsers;
 	/** 当前正在处理的建筑事务 ID。 */
 	TSet<FString> ActiveBuildingTransactions;
+	/** 建筑事务等待外部子系统收敛的累计重试次数。 */
+	TMap<FString, int32> BuildingTransactionRetryCounts;
 	/** 当前正在执行攻击销毁的建筑根 ID。 */
 	TSet<FString> ActiveBuildingDestructions;
 	/** 当前正在提交维修道具和建筑存档的事务。 */
