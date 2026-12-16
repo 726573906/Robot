@@ -25,5 +25,15 @@ bool UDungeonContainerSaveGame::ValidateSaveData() const
 			if (ContainerId.IsEmpty()) return false;
 		}
 	}
+	for (const TPair<FString, FDungeonContainerRefreshJournal>& Pair : PendingContainerRefreshes)
+	{
+		const FDungeonContainerRefreshJournal& Journal = Pair.Value;
+		if (Pair.Key.IsEmpty() || Journal.ContainerId != Pair.Key || Journal.DungeonId.IsEmpty()
+			|| Journal.Day <= 0 || (Journal.bReplaceChestData
+				&& Journal.ChestData.UniqueId != Journal.ContainerId))
+		{
+			return false;
+		}
+	}
 	return true;
 }

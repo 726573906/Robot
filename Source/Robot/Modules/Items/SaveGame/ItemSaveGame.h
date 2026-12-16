@@ -16,6 +16,19 @@ struct FAppliedInventoryDelta
 	TArray<FItemData> Changes;
 };
 
+/** 消耗恢复道具后等待目标玩家运行态存档提交的跨存档日志。 */
+USTRUCT()
+struct FRecoveryItemTransactionJournal
+{
+	GENERATED_BODY()
+	UPROPERTY()
+	FString TransactionId;
+	UPROPERTY()
+	FUniqueNetIdRepl TargetUserId;
+	UPROPERTY()
+	TArray<FItemData> OriginalItems;
+};
+
 /**
  * 
  */
@@ -47,6 +60,11 @@ class ROBOT_API UItemSaveGame : public UBaseSaveGame
 	/** 每个在途事务实际施加的按槽位增量，用于只撤销该事务自己的改动。 */
 	UPROPERTY()
 	TMap<FString, FAppliedInventoryDelta> AppliedTransactionDeltas;
+	/** 事务请求签名，用于拒绝同一事务 ID 携带不同参数。 */
+	UPROPERTY()
+	TMap<FString, FString> AppliedTransactionSignatures;
+	UPROPERTY()
+	TMap<FString, FRecoveryItemTransactionJournal> PendingRecoveryItemTransactions;
 
 public:
 	virtual bool ValidateSaveData() const override;
@@ -187,7 +205,7 @@ public:
 	}
 
 	void AddAppliedStorageTransfer(const FString& TransferId,
-		const TArray<FItemData>& AppliedDelta = TArray<FItemData>())
+		const TArray<FItemData>& AppliedDelta = TArray<FItemData>(), const FString& Signature = FString())
 	{
 		if (!TransferId.IsEmpty())
 		{
@@ -197,6 +215,10 @@ public:
 			FAppliedInventoryDelta Entry;
 			Entry.Changes = AppliedDelta;
 			AppliedTransactionDeltas.Add(TransferId, Entry);
+			if (!Signature.IsEmpty())
+			{
+				AppliedTransactionSignatures.Add(TransferId, Signature);
+			}
 		}
 	}
 
@@ -206,6 +228,17 @@ public:
 		AppliedTransactionUnixSeconds.Remove(TransferId);
 		AppliedTransactionSequences.Remove(TransferId);
 		AppliedTransactionDeltas.Remove(TransferId);
+		AppliedTransactionSignatures.Remove(TransferId);
+	}
+
+	bool GetAppliedTransactionSignature(const FString& TransferId, FString& OutSignature) const
+	{
+		if (const FString* Signature = AppliedTransactionSignatures.Find(TransferId))
+		{
+			OutSignature = *Signature;
+			return true;
+		}
+		return false;
 	}
 
 	bool GetAppliedTransactionDelta(const FString& TransferId, TArray<FItemData>& OutDelta) const
@@ -255,10 +288,29 @@ public:
 				AppliedTransactionUnixSeconds.Remove(*It);
 				AppliedTransactionSequences.Remove(*It);
 				AppliedTransactionDeltas.Remove(*It);
+				AppliedTransactionSignatures.Remove(*It);
 				It.RemoveCurrent();
 				++RemovedCount;
 			}
 		}
 		return RemovedCount;
+	}
+
+	const TMap<FString, FRecoveryItemTransactionJournal>& GetPendingRecoveryItemTransactions() const
+	{
+		return PendingRecoveryItemTransactions;
+	}
+
+	void AddPendingRecoveryItemTransaction(const FRecoveryItemTransactionJournal& Journal)
+	{
+		if (!Journal.TransactionId.IsEmpty())
+		{
+			PendingRecoveryItemTransactions.Add(Journal.TransactionId, Journal);
+		}
+	}
+
+	void RemovePendingRecoveryItemTransaction(const FString& TransactionId)
+	{
+		PendingRecoveryItemTransactions.Remove(TransactionId);
 	}
 };

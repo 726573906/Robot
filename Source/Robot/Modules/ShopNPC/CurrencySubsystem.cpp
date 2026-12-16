@@ -28,7 +28,15 @@ void UCurrencySubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UCurrencySubsystem::Deinitialize()
 {
+	PendingTransactionDeltas.Reset();
+	PendingTransactionCallbacks.Reset();
 	Super::Deinitialize();
+}
+
+FString UCurrencySubsystem::MakePendingTransactionKey(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId) const
+{
+	return RobotPlayerIdentity::MakeKey(UserId) + TEXT("|") + TransactionId;
 }
 
 FString UCurrencySubsystem::GetSlotName() const
@@ -183,8 +191,25 @@ void UCurrencySubsystem::ApplyCurrencyTransaction(const FUniqueNetIdRepl& UserId
 		if (Callback) Callback(false);
 		return;
 	}
+	const FString PendingKey = MakePendingTransactionKey(UserId, TransactionId);
+	if (const int64* PendingDelta = PendingTransactionDeltas.Find(PendingKey))
+	{
+		if (*PendingDelta != Delta)
+		{
+			if (Callback) Callback(false);
+			return;
+		}
+		if (Callback) PendingTransactionCallbacks.FindOrAdd(PendingKey).Add(Callback);
+		return;
+	}
 	if (SaveGame->HasAppliedTransaction(TransactionId))
 	{
+		int64 AppliedDelta = 0;
+		if (SaveGame->GetAppliedTransactionDelta(TransactionId, AppliedDelta) && AppliedDelta != Delta)
+		{
+			if (Callback) Callback(false);
+			return;
+		}
 		if (Callback) Callback(true);
 		return;
 	}
@@ -195,7 +220,9 @@ void UCurrencySubsystem::ApplyCurrencyTransaction(const FUniqueNetIdRepl& UserId
 		return;
 	}
 	SaveGame->Currency += Delta;
-	SaveGame->AddAppliedTransaction(TransactionId);
+	SaveGame->AddAppliedTransaction(TransactionId, Delta);
+	PendingTransactionDeltas.Add(PendingKey, Delta);
+	if (Callback) PendingTransactionCallbacks.FindOrAdd(PendingKey).Add(Callback);
 	if (ARobotPlayerState* PlayerState = FindPlayerState(UserId))
 	{
 		if (UCurrencyComponent* Component = PlayerState->GetComponentByClass<UCurrencyComponent>())
@@ -204,8 +231,9 @@ void UCurrencySubsystem::ApplyCurrencyTransaction(const FUniqueNetIdRepl& UserId
 		}
 	}
 	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
-	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, Delta, Callback](const bool bSaved)
+	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, Delta, PendingKey](const bool bSaved)
 	{
+		TArray<FRobotWriteSaveCallback> Callbacks;
 		if (!bSaved)
 		{
 			if (UCurrencySubsystem* Subsystem = WeakThis.Get())
@@ -239,7 +267,20 @@ void UCurrencySubsystem::ApplyCurrencyTransaction(const FUniqueNetIdRepl& UserId
 					FString::Printf(TEXT("%lld"), Subsystem->GetCurrency(UserId)));
 			}
 		}
-		if (Callback) Callback(bSaved);
+		if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+		{
+			Subsystem->PendingTransactionDeltas.Remove(PendingKey);
+			if (TArray<FRobotWriteSaveCallback>* PendingCallbacks =
+				Subsystem->PendingTransactionCallbacks.Find(PendingKey))
+			{
+				Callbacks = MoveTemp(*PendingCallbacks);
+				Subsystem->PendingTransactionCallbacks.Remove(PendingKey);
+			}
+		}
+		for (FRobotWriteSaveCallback& PendingCallback : Callbacks)
+		{
+			if (PendingCallback) PendingCallback(bSaved);
+		}
 	});
 }
 
@@ -257,9 +298,11 @@ void UCurrencySubsystem::FinalizeCurrencyTransaction(const FUniqueNetIdRepl& Use
 		if (Callback) Callback(true);
 		return;
 	}
+	int64 FinalizedDelta = 0;
+	SaveGame->GetAppliedTransactionDelta(TransactionId, FinalizedDelta);
 	SaveGame->RemoveAppliedTransaction(TransactionId);
 	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
-	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, Callback](const bool bSaved)
+	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, FinalizedDelta, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -267,7 +310,7 @@ void UCurrencySubsystem::FinalizeCurrencyTransaction(const FUniqueNetIdRepl& Use
 			{
 				if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId))
 				{
-					Current->AddAppliedTransaction(TransactionId);
+					Current->AddAppliedTransaction(TransactionId, FinalizedDelta);
 				}
 			}
 		}
@@ -289,13 +332,19 @@ void UCurrencySubsystem::RollbackCurrencyTransaction(const FUniqueNetIdRepl& Use
 		if (Callback) Callback(true);
 		return;
 	}
-	if ((Delta > 0 && SaveGame->Currency < Delta)
-		|| (Delta < 0 && SaveGame->Currency > MAX_int64 + Delta))
+	int64 AppliedDelta = Delta;
+	if (SaveGame->GetAppliedTransactionDelta(TransactionId, AppliedDelta) && AppliedDelta != Delta)
 	{
 		if (Callback) Callback(false);
 		return;
 	}
-	SaveGame->Currency -= Delta;
+	if ((AppliedDelta > 0 && SaveGame->Currency < AppliedDelta)
+		|| (AppliedDelta < 0 && SaveGame->Currency > MAX_int64 + AppliedDelta))
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	SaveGame->Currency -= AppliedDelta;
 	SaveGame->RemoveAppliedTransaction(TransactionId);
 	if (ARobotPlayerState* PlayerState = FindPlayerState(UserId))
 	{
@@ -305,7 +354,7 @@ void UCurrencySubsystem::RollbackCurrencyTransaction(const FUniqueNetIdRepl& Use
 		}
 	}
 	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
-	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, Delta, Callback](const bool bSaved)
+	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, AppliedDelta, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -313,8 +362,8 @@ void UCurrencySubsystem::RollbackCurrencyTransaction(const FUniqueNetIdRepl& Use
 			{
 				if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId))
 				{
-					if ((Delta > 0 && Current->Currency > MAX_int64 - Delta)
-						|| (Delta < 0 && Current->Currency < MIN_int64 - Delta))
+					if ((AppliedDelta > 0 && Current->Currency > MAX_int64 - AppliedDelta)
+						|| (AppliedDelta < 0 && Current->Currency < -AppliedDelta))
 					{
 						UE_LOG(LogTemp, Error,
 							TEXT("货币回滚补偿溢出，保留当前余额等待恢复。TransactionId=%s"),
@@ -322,8 +371,8 @@ void UCurrencySubsystem::RollbackCurrencyTransaction(const FUniqueNetIdRepl& Use
 					}
 					else
 					{
-						Current->Currency += Delta;
-						Current->AddAppliedTransaction(TransactionId);
+						Current->Currency += AppliedDelta;
+						Current->AddAppliedTransaction(TransactionId, AppliedDelta);
 						Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
 					}
 				}
@@ -331,6 +380,334 @@ void UCurrencySubsystem::RollbackCurrencyTransaction(const FUniqueNetIdRepl& Use
 		}
 		if (Callback) Callback(bSaved);
 	});
+}
+
+void UCurrencySubsystem::ExecuteBankExchange(const FUniqueNetIdRepl& UserId, const bool bDeposit,
+	const int64 Count, const FRobotWriteSaveCallback& Callback)
+{
+	UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
+	UInventorySubsystem* Inventory = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	if (!SaveGame || !Inventory || !Inventory->IsInventoryLoaded(UserId) || Count <= 0)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	const FString TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
+	FBankExchangeJournal& Journal = SaveGame->PendingBankExchanges.Add(TransactionId);
+	Journal.TransactionId = TransactionId;
+	Journal.bDeposit = bDeposit;
+	Journal.Count = Count;
+	Journal.MoneyItemValue = Inventory->GetTotalValue(UItemID::GetMoney());
+	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+	Server_SaveSaveGame(UserId, SaveGame,
+		[WeakThis, UserId, TransactionId, Callback](const bool bSaved)
+		{
+			if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+			{
+				if (!bSaved)
+				{
+					if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId))
+					{
+						Current->PendingBankExchanges.Remove(TransactionId);
+					}
+					if (Callback) Callback(false);
+					return;
+				}
+				Subsystem->ContinueBankExchange(UserId, TransactionId, Callback);
+			}
+		});
+}
+
+void UCurrencySubsystem::ContinueBankExchange(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const FRobotWriteSaveCallback& Callback)
+{
+	UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
+	FBankExchangeJournal* Journal = SaveGame ? SaveGame->PendingBankExchanges.Find(TransactionId) : nullptr;
+	UInventorySubsystem* Inventory = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	if (!SaveGame || !Journal || !Inventory)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	const int64 CurrencyDelta = Journal->bDeposit ? Journal->Count : -Journal->Count;
+	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+	if (!HasAppliedCurrencyTransaction(UserId, TransactionId))
+	{
+		ApplyCurrencyTransaction(UserId, TransactionId, CurrencyDelta,
+			[WeakThis, UserId, TransactionId, Callback](const bool bApplied)
+			{
+				if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+				{
+					if (bApplied) Subsystem->ContinueBankExchange(UserId, TransactionId, Callback);
+					else Subsystem->AbortBankExchange(UserId, TransactionId, Callback);
+				}
+			});
+		return;
+	}
+	if (Journal->bInventoryCommitted)
+	{
+		FinalizeBankExchange(UserId, TransactionId, Callback);
+		return;
+	}
+	if (Inventory->HasAppliedInventoryTransaction(UserId, TransactionId))
+	{
+		Journal->bInventoryCommitted = true;
+		Server_SaveSaveGame(UserId, SaveGame,
+			[WeakThis, UserId, TransactionId, Callback](const bool bSaved)
+			{
+				if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+				{
+					if (bSaved) Subsystem->FinalizeBankExchange(UserId, TransactionId, Callback);
+					else if (Callback) Callback(false);
+				}
+			});
+		return;
+	}
+	FItemData Change;
+	Change.ItemId = UItemID::GetMoney();
+	Change.Count = Journal->bDeposit ? -Journal->Count : Journal->Count;
+	Change.Value = Journal->MoneyItemValue;
+	TArray<FItemData> Changes{Change};
+	Inventory->ApplyInventoryBatchTransaction(UserId, TransactionId, Changes,
+		[WeakThis, UserId, TransactionId, Callback](const bool bApplied)
+		{
+			UCurrencySubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem) return;
+			if (!bApplied)
+			{
+				Subsystem->AbortBankExchange(UserId, TransactionId, Callback);
+				return;
+			}
+			UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId);
+			FBankExchangeJournal* CurrentJournal = Current
+				? Current->PendingBankExchanges.Find(TransactionId) : nullptr;
+			if (!Current || !CurrentJournal)
+			{
+				if (Callback) Callback(false);
+				return;
+			}
+			CurrentJournal->bInventoryCommitted = true;
+			Subsystem->Server_SaveSaveGame(UserId, Current,
+				[WeakThis, UserId, TransactionId, Callback](const bool bSaved)
+				{
+					if (UCurrencySubsystem* CurrentSubsystem = WeakThis.Get())
+					{
+						if (bSaved) CurrentSubsystem->FinalizeBankExchange(UserId, TransactionId, Callback);
+						else if (Callback) Callback(false);
+					}
+				});
+		});
+}
+
+void UCurrencySubsystem::AbortBankExchange(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const FRobotWriteSaveCallback& Callback)
+{
+	UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
+	const FBankExchangeJournal* Journal = SaveGame ? SaveGame->PendingBankExchanges.Find(TransactionId) : nullptr;
+	UInventorySubsystem* Inventory = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	if (!SaveGame || !Journal || !Inventory)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	const int64 CurrencyDelta = Journal->bDeposit ? Journal->Count : -Journal->Count;
+	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+	const auto RollbackCurrency = [WeakThis, UserId, TransactionId, CurrencyDelta, Callback]()
+	{
+		if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+		{
+			Subsystem->RollbackCurrencyTransaction(UserId, TransactionId, CurrencyDelta,
+				[WeakThis, UserId, TransactionId, Callback](const bool bRolledBack)
+				{
+					UCurrencySubsystem* CurrentSubsystem = WeakThis.Get();
+					UCurrencySaveGame* Current = CurrentSubsystem
+						? CurrentSubsystem->GetSaveGame<UCurrencySaveGame>(UserId) : nullptr;
+					if (!CurrentSubsystem || !Current || !bRolledBack)
+					{
+						if (Callback) Callback(false);
+						return;
+					}
+					Current->PendingBankExchanges.Remove(TransactionId);
+					CurrentSubsystem->Server_SaveSaveGame(UserId, Current, Callback);
+				});
+		}
+	};
+	if (Inventory->HasAppliedInventoryTransaction(UserId, TransactionId))
+	{
+		Inventory->RollbackInventoryBatchTransaction(UserId, TransactionId, TArray<FItemData>(),
+			[RollbackCurrency, Callback](const bool bRolledBack)
+			{
+				if (bRolledBack) RollbackCurrency();
+				else if (Callback) Callback(false);
+			});
+		return;
+	}
+	RollbackCurrency();
+}
+
+void UCurrencySubsystem::FinalizeBankExchange(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const FRobotWriteSaveCallback& Callback)
+{
+	UInventorySubsystem* Inventory = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	if (!Inventory)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+	Inventory->FinalizeInventoryTransaction(UserId, TransactionId,
+		[WeakThis, UserId, TransactionId, Callback](const bool bInventoryFinalized)
+		{
+			UCurrencySubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem || !bInventoryFinalized)
+			{
+				if (Callback) Callback(false);
+				return;
+			}
+			Subsystem->FinalizeCurrencyTransaction(UserId, TransactionId,
+				[WeakThis, UserId, TransactionId, Callback](const bool bCurrencyFinalized)
+				{
+					UCurrencySubsystem* CurrentSubsystem = WeakThis.Get();
+					UCurrencySaveGame* Current = CurrentSubsystem
+						? CurrentSubsystem->GetSaveGame<UCurrencySaveGame>(UserId) : nullptr;
+					if (!CurrentSubsystem || !Current || !bCurrencyFinalized)
+					{
+						if (Callback) Callback(false);
+						return;
+					}
+					Current->PendingBankExchanges.Remove(TransactionId);
+					CurrentSubsystem->Server_SaveSaveGame(UserId, Current, Callback);
+				});
+		});
+}
+
+void UCurrencySubsystem::RecoverPendingBankExchanges(const FUniqueNetIdRepl& UserId)
+{
+	const UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
+	if (!SaveGame) return;
+	TArray<FString> TransactionIds;
+	SaveGame->PendingBankExchanges.GetKeys(TransactionIds);
+	for (const FString& TransactionId : TransactionIds)
+	{
+		ContinueBankExchange(UserId, TransactionId, FRobotWriteSaveCallback());
+	}
+}
+
+int64 UCurrencySubsystem::GetStockEscrow(const FUniqueNetIdRepl& UserId)
+{
+	const UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
+	return SaveGame ? FMath::Max<int64>(0, SaveGame->StockEscrow) : 0;
+}
+
+void UCurrencySubsystem::ApplyStockInvestment(const FUniqueNetIdRepl& UserId, const int64 Stake,
+	const FRobotWriteSaveCallback& Callback)
+{
+	UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
+	if (!SaveGame || Stake <= 0 || SaveGame->Currency < Stake
+		|| SaveGame->StockEscrow > MAX_int64 - Stake)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	SaveGame->Currency -= Stake;
+	SaveGame->StockEscrow += Stake;
+	InitializePlayerCurrency(FindPlayerState(UserId));
+	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, Stake, Callback](const bool bSaved)
+	{
+		if (!bSaved)
+		{
+			if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+			{
+				if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId);
+					Current && Current->StockEscrow >= Stake && Current->Currency <= MAX_int64 - Stake)
+				{
+					Current->StockEscrow -= Stake;
+					Current->Currency += Stake;
+					Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+				}
+			}
+		}
+		if (Callback) Callback(bSaved);
+	});
+}
+
+void UCurrencySubsystem::SettleStockInvestment(const FUniqueNetIdRepl& UserId, const int64 Payout,
+	const FRobotWriteSaveCallback& Callback)
+{
+	UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
+	if (!SaveGame || Payout < 0 || SaveGame->StockEscrow <= 0
+		|| SaveGame->Currency > MAX_int64 - Payout)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	const int64 PreviousEscrow = SaveGame->StockEscrow;
+	SaveGame->StockEscrow = 0;
+	SaveGame->Currency += Payout;
+	InitializePlayerCurrency(FindPlayerState(UserId));
+	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+	Server_SaveSaveGame(UserId, SaveGame,
+		[WeakThis, UserId, PreviousEscrow, Payout, Callback](const bool bSaved)
+		{
+			if (!bSaved)
+			{
+				if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+				{
+					if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId);
+						Current && Current->StockEscrow == 0 && Current->Currency >= Payout)
+					{
+						Current->Currency -= Payout;
+						Current->StockEscrow = PreviousEscrow;
+						Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+					}
+				}
+			}
+			if (Callback) Callback(bSaved);
+		});
+}
+
+void UCurrencySubsystem::RecoverStockEscrow(const FUniqueNetIdRepl& UserId,
+	const FRobotWriteSaveCallback& Callback)
+{
+	UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
+	if (!SaveGame || SaveGame->StockEscrow <= 0)
+	{
+		if (Callback) Callback(SaveGame != nullptr);
+		return;
+	}
+	const int64 Escrow = SaveGame->StockEscrow;
+	if (SaveGame->Currency > MAX_int64 - Escrow)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	SaveGame->StockEscrow = 0;
+	SaveGame->Currency += Escrow;
+	InitializePlayerCurrency(FindPlayerState(UserId));
+	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+	Server_SaveSaveGame(UserId, SaveGame,
+		[WeakThis, UserId, Escrow, Callback](const bool bSaved)
+		{
+			if (!bSaved)
+			{
+				if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+				{
+					if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId);
+						Current && Current->StockEscrow == 0 && Current->Currency >= Escrow)
+					{
+						Current->Currency -= Escrow;
+						Current->StockEscrow = Escrow;
+						Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+					}
+				}
+			}
+			if (Callback) Callback(bSaved);
+		});
 }
 
 void UCurrencySubsystem::BindServer(FSubsystemCollectionBase& Collection)
@@ -357,7 +734,18 @@ void UCurrencySubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 
 void UCurrencySubsystem::OnServerPlayerReady(const FUniqueNetIdRepl& UserId, const bool bLoadSucceeded)
 {
-	if (bLoadSucceeded) Init(UserId);
+	if (bLoadSucceeded)
+	{
+		Init(UserId);
+		const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+		RecoverStockEscrow(UserId, [WeakThis, UserId](const bool)
+		{
+			if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+			{
+				Subsystem->RecoverPendingBankExchanges(UserId);
+			}
+		});
+	}
 }
 
 void UCurrencySubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)

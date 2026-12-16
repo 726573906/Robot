@@ -119,69 +119,15 @@ void UBankActorComponent::ExecuteExchange(const bool bDeposit, const int64 Count
 		return;
 	}
 
-	const FString TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
-	const int64 CurrencyDelta = bDeposit ? Count : -Count;
 	const TWeakObjectPtr<UBankActorComponent> WeakThis(this);
-	Currency->ApplyCurrencyTransaction(UserId, TransactionId, CurrencyDelta,
-		[WeakThis, UserId, TransactionId, Count, bDeposit, InventorySubsystem, CurrencyDelta](const bool bCurrencySaved)
+	Currency->ExecuteBankExchange(UserId, bDeposit, Count,
+		[WeakThis](const bool bSucceeded)
 		{
-			UBankActorComponent* Component = WeakThis.Get();
-			if (!Component || !bCurrencySaved)
+			if (UBankActorComponent* Component = WeakThis.Get())
 			{
-				if (Component) Component->FinishExchange(EBankExchangeResult::SaveFailed);
-				return;
+				Component->FinishExchange(bSucceeded
+					? EBankExchangeResult::Success : EBankExchangeResult::SaveFailed);
 			}
-			FItemData Change;
-			Change.ItemId = UItemID::GetMoney();
-			Change.Count = bDeposit ? -Count : Count;
-			if (!bDeposit)
-			{
-				Change.Value = InventorySubsystem->GetTotalValue(UItemID::GetMoney());
-			}
-			TArray<FItemData> Changes;
-			Changes.Add(Change);
-			InventorySubsystem->ApplyInventoryBatchTransaction(UserId, TransactionId, Changes,
-				[WeakThis, UserId, TransactionId, CurrencyDelta](const bool bInventorySaved)
-				{
-					UBankActorComponent* Current = WeakThis.Get();
-					if (!Current)
-					{
-						return;
-					}
-					UCurrencySubsystem* CurrencySubsystem = Current->GetWorld()->GetGameInstance()
-						->GetSubsystem<UCurrencySubsystem>();
-					if (!bInventorySaved)
-					{
-						CurrencySubsystem->RollbackCurrencyTransaction(UserId, TransactionId, CurrencyDelta,
-							[WeakThis](const bool bRolledBack)
-							{
-								if (UBankActorComponent* Inner = WeakThis.Get())
-									Inner->FinishExchange(bRolledBack ? EBankExchangeResult::InventoryRejected : EBankExchangeResult::SaveFailed);
-							});
-						return;
-					}
-					CurrencySubsystem->FinalizeCurrencyTransaction(UserId, TransactionId,
-						[WeakThis, UserId, TransactionId](const bool bCurrencyFinalized)
-						{
-							if (!bCurrencyFinalized)
-							{
-								if (UBankActorComponent* Inner = WeakThis.Get()) Inner->FinishExchange(EBankExchangeResult::SaveFailed);
-								return;
-							}
-							if (UBankActorComponent* Inner = WeakThis.Get())
-							{
-								if (UInventorySubsystem* Inventory = Inner->GetWorld()->GetGameInstance()->GetSubsystem<UInventorySubsystem>())
-								{
-									Inventory->FinalizeInventoryTransaction(UserId, TransactionId,
-										[WeakThis](const bool bInventoryFinalized)
-										{
-											if (UBankActorComponent* Component = WeakThis.Get())
-												Component->FinishExchange(bInventoryFinalized ? EBankExchangeResult::Success : EBankExchangeResult::SaveFailed);
-										});
-								}
-							}
-						});
-				});
 		});
 }
 

@@ -215,7 +215,8 @@ void UTreasureChestSubsystem::GetTreasureRandomItems(UTreasureChestComponent* Tr
 	}
 }
 
-void UTreasureChestSubsystem::SetChestData(const FTreasureChestData& TreasureChestData)
+void UTreasureChestSubsystem::SetChestData(const FTreasureChestData& TreasureChestData,
+	const FRobotWriteSaveCallback& Callback)
 {
 	const FUniqueNetIdRepl WorldSaveId;
 	if (bWorldSaveReady && !TreasureChestData.UniqueId.IsEmpty())
@@ -230,10 +231,12 @@ void UTreasureChestSubsystem::SetChestData(const FTreasureChestData& TreasureChe
 				SaveGame->SetChestData(TreasureChestData);
 				RewardReadAuthorizedUsers.Remove(TreasureChestData.UniqueId);
 				bWorldDirty = true;
-				ServerSaveGame(WorldSaveId);
+				Server_SaveSaveGame(WorldSaveId, SaveGame, Callback);
+				return;
 			}
 		}
 	}
+	if (Callback) Callback(false);
 }
 
 bool UTreasureChestSubsystem::GetChestData(const FString& UniqueId, FTreasureChestData& OutData)

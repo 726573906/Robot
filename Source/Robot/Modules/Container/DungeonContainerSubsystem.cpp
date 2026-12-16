@@ -157,6 +157,13 @@ void UDungeonContainerSubsystem::InitializeRegisteredContainers()
 void UDungeonContainerSubsystem::InitializeContainer(UDungeonContainerComponent* Container)
 {
 	if (!bWorldSaveReady || !IsValid(Container) || !Container->HasAuthority()) return;
+	if (const UDungeonContainerSaveGame* Save =
+		GetSaveGame<UDungeonContainerSaveGame>(FUniqueNetIdRepl());
+		Save && Save->PendingContainerRefreshes.Contains(Container->GetTreasureChestId()))
+	{
+		ApplyPendingContainerRefresh(Container->GetTreasureChestId());
+		return;
+	}
 	FTreasureChestData Data;
 	UTreasureChestSubsystem* Chests = GetGameInstance()->GetSubsystem<UTreasureChestSubsystem>();
 	if (!Chests) return;
@@ -291,47 +298,140 @@ bool UDungeonContainerSubsystem::Server_PrepareContainer(UDungeonContainerCompon
 	UTreasureChestSubsystem* Chests = GetGameInstance()->GetSubsystem<UTreasureChestSubsystem>();
 	if (!Chests) return false;
 	if (Chests->IsRewardReadLocked(Container->GetTreasureChestId())) return false;
+	UDungeonContainerSaveGame* DungeonSave = GetSaveGame<UDungeonContainerSaveGame>(FUniqueNetIdRepl());
+	if (!DungeonSave) return false;
+	if (DungeonSave->PendingContainerRefreshes.Contains(Container->GetTreasureChestId()))
+	{
+		ApplyPendingContainerRefresh(Container->GetTreasureChestId());
+		return false;
+	}
 	FTreasureChestData Existing;
 	const bool bHasExisting = Chests->GetChestData(Container->GetTreasureChestId(), Existing);
 	const bool bNeedsRefresh = !bHasExisting || State->PendingContainerIds.Contains(Container->GetTreasureChestId());
 	if (bNeedsRefresh)
 	{
+		if (ActiveContainerRefreshes.Contains(Container->GetTreasureChestId())) return false;
 		const bool bRoll = FMath::FRand() <= static_cast<float>(Link.RefreshProbability) / 10.0f;
+		FDungeonContainerRefreshJournal Journal;
+		Journal.DungeonId = Link.DungeonId;
+		Journal.ContainerId = Container->GetTreasureChestId();
+		Journal.Day = Day;
+		Journal.bReplaceChestData = bRoll;
 		if (bRoll)
 		{
-			FTreasureChestData Data;
-			Data.UniqueId = Container->GetTreasureChestId();
-			Data.bOpened = false;
-			if (!BuildRandomItems(Template, Data.ItemDatas))
+			Journal.ChestData.UniqueId = Container->GetTreasureChestId();
+			Journal.ChestData.bOpened = false;
+			if (!BuildRandomItems(Template, Journal.ChestData.ItemDatas))
 			{
 				return false;
 			}
-			Data.bDepleted = Data.ItemDatas.IsEmpty();
-			Chests->SetChestData(Data);
-			Container->Server_Init(Data);
+			Journal.ChestData.bDepleted = Journal.ChestData.ItemDatas.IsEmpty();
 		}
 		else
 		{
-			Container->Server_Init(Existing);
+			Journal.ChestData = Existing;
 		}
-		State->ContainerRefreshDays.Add(Container->GetTreasureChestId(), Day);
-		State->PendingContainerIds.Remove(Container->GetTreasureChestId());
-		State->bRefreshPending = !State->PendingContainerIds.IsEmpty();
-		bWorldDirty = true;
+		DungeonSave->PendingContainerRefreshes.Add(Journal.ContainerId, Journal);
+		ActiveContainerRefreshes.Add(Journal.ContainerId);
+		const FString ContainerId = Journal.ContainerId;
+		const TWeakObjectPtr<UDungeonContainerSubsystem> WeakThis(this);
+		Server_SaveSaveGame(FUniqueNetIdRepl(), DungeonSave,
+			[WeakThis, ContainerId](const bool bPrepared)
+			{
+				if (UDungeonContainerSubsystem* Subsystem = WeakThis.Get())
+				{
+					Subsystem->ActiveContainerRefreshes.Remove(ContainerId);
+					if (bPrepared) Subsystem->ApplyPendingContainerRefresh(ContainerId);
+					else if (UDungeonContainerSaveGame* Save =
+						Subsystem->GetSaveGame<UDungeonContainerSaveGame>(FUniqueNetIdRepl()))
+					{
+						Save->PendingContainerRefreshes.Remove(ContainerId);
+					}
+				}
+			});
+		return false;
 	}
 	else if (bHasExisting)
 	{
 		Container->Server_Init(Existing);
 	}
-	if (bNeedsRefresh)
-	{
-		const FUniqueNetIdRepl WorldId;
-		if (UDungeonContainerSaveGame* Save = GetSaveGame<UDungeonContainerSaveGame>(WorldId))
-		{
-			Server_SaveSaveGame(WorldId, Save, FRobotWriteSaveCallback());
-		}
-	}
 	return true;
+}
+
+void UDungeonContainerSubsystem::ApplyPendingContainerRefresh(const FString& ContainerId)
+{
+	UDungeonContainerSaveGame* Save = GetSaveGame<UDungeonContainerSaveGame>(FUniqueNetIdRepl());
+	const FDungeonContainerRefreshJournal* Journal = Save
+		? Save->PendingContainerRefreshes.Find(ContainerId) : nullptr;
+	if (!Journal || ActiveContainerRefreshes.Contains(ContainerId)) return;
+	ActiveContainerRefreshes.Add(ContainerId);
+	if (!Journal->bReplaceChestData)
+	{
+		CompletePendingContainerRefresh(ContainerId, true);
+		return;
+	}
+	UTreasureChestSubsystem* Chests = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UTreasureChestSubsystem>() : nullptr;
+	if (!Chests)
+	{
+		ActiveContainerRefreshes.Remove(ContainerId);
+		return;
+	}
+	const TWeakObjectPtr<UDungeonContainerSubsystem> WeakThis(this);
+	Chests->SetChestData(Journal->ChestData,
+		[WeakThis, ContainerId](const bool bSaved)
+		{
+			if (UDungeonContainerSubsystem* Subsystem = WeakThis.Get())
+			{
+				Subsystem->CompletePendingContainerRefresh(ContainerId, bSaved);
+			}
+		});
+}
+
+void UDungeonContainerSubsystem::CompletePendingContainerRefresh(const FString& ContainerId,
+	const bool bChestSaved)
+{
+	UDungeonContainerSaveGame* Save = GetSaveGame<UDungeonContainerSaveGame>(FUniqueNetIdRepl());
+	const FDungeonContainerRefreshJournal* Stored = Save
+		? Save->PendingContainerRefreshes.Find(ContainerId) : nullptr;
+	if (!Save || !Stored || !bChestSaved)
+	{
+		ActiveContainerRefreshes.Remove(ContainerId);
+		return;
+	}
+	const FDungeonContainerRefreshJournal Journal = *Stored;
+	FDungeonRefreshState* State = Save->DungeonStates.Find(Journal.DungeonId);
+	if (!State)
+	{
+		ActiveContainerRefreshes.Remove(ContainerId);
+		return;
+	}
+	State->ContainerRefreshDays.Add(ContainerId, Journal.Day);
+	State->PendingContainerIds.Remove(ContainerId);
+	State->bRefreshPending = !State->PendingContainerIds.IsEmpty();
+	Save->PendingContainerRefreshes.Remove(ContainerId);
+	if (UDungeonContainerComponent* Container = RegisteredContainers.FindRef(ContainerId).Get())
+	{
+		Container->Server_Init(Journal.ChestData);
+	}
+	bWorldDirty = true;
+	const TWeakObjectPtr<UDungeonContainerSubsystem> WeakThis(this);
+	Server_SaveSaveGame(FUniqueNetIdRepl(), Save,
+		[WeakThis, ContainerId, Journal](const bool bSaved)
+		{
+			if (UDungeonContainerSubsystem* Subsystem = WeakThis.Get())
+			{
+				Subsystem->ActiveContainerRefreshes.Remove(ContainerId);
+				if (!bSaved)
+				{
+					if (UDungeonContainerSaveGame* Current =
+						Subsystem->GetSaveGame<UDungeonContainerSaveGame>(FUniqueNetIdRepl()))
+					{
+						Current->PendingContainerRefreshes.Add(ContainerId, Journal);
+					}
+				}
+			}
+		});
 }
 
 UContainerConfigDataAsset* UDungeonContainerSubsystem::GetContainerConfigDataAsset()

@@ -536,139 +536,6 @@ void UShopSubsystem::PurchaseTransactional(UShopActorComponent* Component, const
 		}
 	}
 
-	// 数值货币购买只处理本次在线请求：先再次确认余额，奖励成功入包后再扣款。
-	// 该路径不写 PendingPurchases，也不会在玩家重新登录时恢复发放奖励。
-	if (Config.UsesNumericCurrency())
-	{
-		UInventorySubsystem* InventorySubsystem = GetGameInstance()
-			? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
-		UCurrencySubsystem* CurrencySubsystem = GetGameInstance()
-			? GetGameInstance()->GetSubsystem<UCurrencySubsystem>() : nullptr;
-		const int64 CurrencyCost = Message.Count * static_cast<int64>(Config.Count);
-		const FString ActiveKey = FString::Printf(TEXT("CurrencyPurchase|%s|%s|%s"),
-			*RobotPlayerIdentity::MakeKey(UserId), *Component->NPCId.ToString(), *Message.Key);
-		if (!InventorySubsystem || !CurrencySubsystem || !CurrencySubsystem->HasCurrency(UserId, CurrencyCost)
-			|| ActivePurchaseTransactions.Contains(ActiveKey))
-		{
-			if (Callback) Callback(false);
-			return;
-		}
-
-		const FString TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
-		const TArray<FItemData> OriginalItems = InventorySubsystem->GetItemDatas(UserId);
-		const int32 NewInventory = Config.Limit > 0
-			? FMath::Max(0, Component->Inventory.FindRef(Message.Key) - static_cast<int32>(Message.Count)) : INDEX_NONE;
-		FItemData RewardChange;
-		RewardChange.ItemId = Config.ItemId;
-		RewardChange.Count = Message.Count;
-		RewardChange.Value = RobotPlayerComponentUtil::ServerGetTotalValue(Component, Config.ItemId);
-		TArray<FItemData> RewardChanges;
-		RewardChanges.Add(RewardChange);
-		ActivePurchaseTransactions.Add(ActiveKey);
-
-		const TWeakObjectPtr<UShopSubsystem> WeakThis(this);
-		const TWeakObjectPtr<UShopActorComponent> WeakComponent(Component);
-		InventorySubsystem->ApplyInventoryBatchTransaction(UserId, TransactionId, RewardChanges,
-			[WeakThis, WeakComponent, UserId, TransactionId, ActiveKey, CurrencyCost, OriginalItems,
-				NewInventory, Message, Callback](const bool bRewardSaved)
-		{
-			UShopSubsystem* Subsystem = WeakThis.Get();
-			if (!Subsystem || !bRewardSaved)
-			{
-				if (Subsystem) Subsystem->ActivePurchaseTransactions.Remove(ActiveKey);
-				if (Callback) Callback(false);
-				return;
-			}
-
-			UCurrencySubsystem* Currency = Subsystem->GetGameInstance()
-				? Subsystem->GetGameInstance()->GetSubsystem<UCurrencySubsystem>() : nullptr;
-			UInventorySubsystem* Inventory = Subsystem->GetGameInstance()
-				? Subsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
-			if (!Currency || !Inventory)
-			{
-				Subsystem->ActivePurchaseTransactions.Remove(ActiveKey);
-				if (Callback) Callback(false);
-				return;
-			}
-
-			// ApplyCurrencyTransaction 会在真正扣款时再次校验余额，防止等待入包期间余额发生变化。
-			Currency->ApplyCurrencyTransaction(UserId, TransactionId, -CurrencyCost,
-				[WeakThis, WeakComponent, UserId, TransactionId, ActiveKey, OriginalItems,
-					NewInventory, Message, Callback](const bool bCurrencySaved)
-			{
-				UShopSubsystem* CurrentSubsystem = WeakThis.Get();
-				UInventorySubsystem* CurrentInventory = CurrentSubsystem && CurrentSubsystem->GetGameInstance()
-					? CurrentSubsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
-				if (!CurrentSubsystem || !CurrentInventory)
-				{
-					if (CurrentSubsystem) CurrentSubsystem->ActivePurchaseTransactions.Remove(ActiveKey);
-					if (Callback) Callback(false);
-					return;
-				}
-				if (!bCurrencySaved)
-				{
-					// 在线请求内扣款失败时撤销刚发放的奖励；此补偿不用于崩溃恢复。
-					CurrentInventory->RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems,
-						[WeakThis, ActiveKey, TransactionId, Callback](const bool bRolledBack)
-					{
-						if (UShopSubsystem* Inner = WeakThis.Get())
-						{
-							if (bRolledBack)
-							{
-								Inner->ActivePurchaseTransactions.Remove(ActiveKey);
-							}
-							else
-							{
-								// 奖励仍在背包中，保留购买锁避免重复购买，并交由回执恢复处理。
-								UE_LOG(LogTemp, Error,
-									TEXT("商店购买奖励撤销未完成，保留购买锁等待恢复。TransactionId=%s"),
-									*TransactionId);
-							}
-						}
-						if (Callback) Callback(false);
-					});
-					return;
-				}
-
-				if (UShopSaveGame* CurrentSave = CurrentSubsystem->GetSaveGame<UShopSaveGame>(UserId))
-				{
-					if (NewInventory >= 0)
-					{
-						CurrentSave->SetInventory(MakeInventoryKey(
-							WeakComponent.IsValid() ? WeakComponent->NPCId : NAME_None, Message.Key), NewInventory);
-					}
-					CurrentSubsystem->Server_SaveSaveGame(UserId, CurrentSave, FRobotWriteSaveCallback());
-				}
-
-				if (UCurrencySubsystem* CurrentCurrency = CurrentSubsystem->GetGameInstance()
-					? CurrentSubsystem->GetGameInstance()->GetSubsystem<UCurrencySubsystem>() : nullptr)
-				{
-					CurrentCurrency->FinalizeCurrencyTransaction(UserId, TransactionId);
-				}
-				CurrentInventory->FinalizeInventoryTransaction(UserId, TransactionId);
-				CurrentSubsystem->ActivePurchaseTransactions.Remove(ActiveKey);
-				if (NewInventory >= 0)
-				{
-					if (UShopActorComponent* CurrentComponent = WeakComponent.Get())
-					{
-						CurrentComponent->Inventory.Add(Message.Key, NewInventory);
-						CurrentComponent->RebuildReplicatedInventory();
-						for (UShopItem* ShopItem : CurrentComponent->ShopItems)
-						{
-							if (ShopItem && ShopItem->Key == Message.Key)
-							{
-								ShopItem->SetInventory(NewInventory);
-								break;
-							}
-						}
-					}
-				}
-				if (Callback) Callback(true);
-			});
-		});
-		return;
-	}
-
 	FShopPurchaseJournal Journal;
 	Journal.TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
 	Journal.NPCId = Component->NPCId;
@@ -750,36 +617,12 @@ void UShopSubsystem::RecoverPendingPurchases(const FUniqueNetIdRepl& UserId,
 		return;
 	}
 	FString NextTransactionId;
-	bool bDiscardedCurrencyPurchase = false;
 	for (auto It = SaveGame->PendingPurchases.CreateIterator(); It; ++It)
 	{
-		if (It.Value().bCostIsCurrency)
-		{
-			ActivePurchaseTransactions.Remove(It.Key());
-			It.RemoveCurrent();
-			bDiscardedCurrencyPurchase = true;
-			continue;
-		}
 		if (NextTransactionId.IsEmpty() && !ActivePurchaseTransactions.Contains(It.Key()))
 		{
 			NextTransactionId = It.Key();
 		}
-	}
-	if (bDiscardedCurrencyPurchase)
-	{
-		const TWeakObjectPtr<UShopSubsystem> WeakThis(this);
-		Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, Callback](const bool bSaved)
-		{
-			if (UShopSubsystem* Subsystem = WeakThis.Get(); Subsystem && bSaved)
-			{
-				Subsystem->RecoverPendingPurchases(UserId, Callback);
-			}
-			else if (Callback)
-			{
-				Callback(false);
-			}
-		});
-		return;
 	}
 	if (NextTransactionId.IsEmpty())
 	{
@@ -823,7 +666,8 @@ void UShopSubsystem::ProcessPurchase(const FUniqueNetIdRepl& UserId, const FStri
 		}
 		return;
 	}
-	if (Journal->Phase == EShopPurchasePhase::InventoryCommitted)
+	if (Journal->Phase == EShopPurchasePhase::CurrencyCommitted
+		|| (!Journal->bCostIsCurrency && Journal->Phase == EShopPurchasePhase::InventoryCommitted))
 	{
 		FinishPurchase(UserId, TransactionId, Callback);
 		return;
@@ -880,12 +724,116 @@ void UShopSubsystem::ProcessPurchase(const FUniqueNetIdRepl& UserId, const FStri
 		return;
 	}
 
-	// 数值货币购买不允许通过日志恢复或补发奖励；旧日志只做废弃清理。
-	SaveGame->PendingPurchases.Remove(TransactionId);
-	ActivePurchaseTransactions.Remove(TransactionId);
-	Server_SaveSaveGame(UserId, SaveGame, [Callback](const bool)
+	if (Journal->Phase == EShopPurchasePhase::Prepared)
 	{
-		if (Callback) Callback(false);
+		FItemData RewardChange;
+		RewardChange.Slot = INDEX_NONE;
+		RewardChange.ItemId = Journal->RewardItemId;
+		RewardChange.Count = Journal->RewardCount;
+		RewardChange.Value = Journal->RewardValue;
+		const TWeakObjectPtr<UShopSubsystem> WeakThis(this);
+		InventorySubsystem->ApplyInventoryBatchTransaction(UserId, TransactionId, {RewardChange},
+			[WeakThis, UserId, TransactionId, Callback](const bool bInventorySaved)
+		{
+			UShopSubsystem* Subsystem = WeakThis.Get();
+			UShopSaveGame* CurrentSave = Subsystem ? Subsystem->GetSaveGame<UShopSaveGame>(UserId) : nullptr;
+			FShopPurchaseJournal* CurrentJournal = CurrentSave
+				? CurrentSave->PendingPurchases.Find(TransactionId) : nullptr;
+			if (!Subsystem || !CurrentSave || !CurrentJournal)
+			{
+				if (Callback) Callback(false);
+				return;
+			}
+			if (!bInventorySaved)
+			{
+				CurrentSave->PendingPurchases.Remove(TransactionId);
+				Subsystem->ActivePurchaseTransactions.Remove(TransactionId);
+				Subsystem->Server_SaveSaveGame(UserId, CurrentSave, [Callback](const bool)
+				{
+					if (Callback) Callback(false);
+				});
+				return;
+			}
+			CurrentJournal->Phase = EShopPurchasePhase::InventoryCommitted;
+			Subsystem->Server_SaveSaveGame(UserId, CurrentSave,
+				[WeakThis, UserId, TransactionId, Callback](const bool bPhaseSaved)
+				{
+					if (UShopSubsystem* Current = WeakThis.Get())
+					{
+						if (bPhaseSaved) Current->ProcessPurchase(UserId, TransactionId, Callback);
+						else
+						{
+							Current->ActivePurchaseTransactions.Remove(TransactionId);
+							if (Callback) Callback(false);
+						}
+					}
+				});
+		});
+		return;
+	}
+
+	// 奖励已持久化后再扣数值货币；相同事务号让重启恢复保持幂等。
+	const TWeakObjectPtr<UShopSubsystem> WeakThis(this);
+	CurrencySubsystem->ApplyCurrencyTransaction(UserId, TransactionId, -Journal->CurrencyCost,
+		[WeakThis, UserId, TransactionId, Callback](const bool bCurrencySaved)
+	{
+		UShopSubsystem* Subsystem = WeakThis.Get();
+		UShopSaveGame* CurrentSave = Subsystem ? Subsystem->GetSaveGame<UShopSaveGame>(UserId) : nullptr;
+		FShopPurchaseJournal* CurrentJournal = CurrentSave
+			? CurrentSave->PendingPurchases.Find(TransactionId) : nullptr;
+		UInventorySubsystem* Inventory = Subsystem && Subsystem->GetGameInstance()
+			? Subsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+		if (!Subsystem || !CurrentSave || !CurrentJournal || !Inventory)
+		{
+			if (Callback) Callback(false);
+			return;
+		}
+		if (!bCurrencySaved)
+		{
+			// 余额在等待奖励入包期间发生变化时，精确撤销本事务奖励后清理日志。
+			Inventory->RollbackInventoryBatchTransaction(UserId, TransactionId, TArray<FItemData>(),
+				[WeakThis, UserId, TransactionId, Callback](const bool bRolledBack)
+				{
+					UShopSubsystem* Current = WeakThis.Get();
+					UShopSaveGame* Save = Current ? Current->GetSaveGame<UShopSaveGame>(UserId) : nullptr;
+					if (!Current || !Save || !bRolledBack)
+					{
+						if (Current) Current->ActivePurchaseTransactions.Remove(TransactionId);
+						if (Callback) Callback(false);
+						return;
+					}
+					Save->PendingPurchases.Remove(TransactionId);
+					Current->Server_SaveSaveGame(UserId, Save,
+						[WeakThis, TransactionId, Callback](const bool bCleared)
+						{
+							if (UShopSubsystem* Inner = WeakThis.Get())
+							{
+								Inner->ActivePurchaseTransactions.Remove(TransactionId);
+							}
+							if (Callback) Callback(false);
+						});
+				});
+			return;
+		}
+		if (CurrentJournal->NewInventory >= 0)
+		{
+			CurrentSave->SetInventory(MakeInventoryKey(CurrentJournal->NPCId, CurrentJournal->ShopKey),
+				CurrentJournal->NewInventory);
+		}
+		CurrentJournal->Phase = EShopPurchasePhase::CurrencyCommitted;
+		Subsystem->Server_SaveSaveGame(UserId, CurrentSave,
+			[WeakThis, UserId, TransactionId, Callback](const bool bShopSaved)
+			{
+				if (UShopSubsystem* Current = WeakThis.Get())
+				{
+					if (bShopSaved) Current->FinishPurchase(UserId, TransactionId, Callback);
+					else
+					{
+						Current->ActivePurchaseTransactions.Remove(TransactionId);
+						if (Callback) Callback(false);
+					}
+				}
+			});
 	});
 }
 
@@ -951,9 +899,18 @@ void UShopSubsystem::FinishPurchase(const FUniqueNetIdRepl& UserId, const FStrin
 			if (UCurrencySubsystem* Currency = GetGameInstance()->GetSubsystem<UCurrencySubsystem>())
 			{
 				Currency->FinalizeCurrencyTransaction(UserId, TransactionId,
-					[FinalizeInventory](const bool bCurrencyReceiptCleared)
+					[WeakThis, TransactionId, Callback, FinalizeInventory](const bool bCurrencyReceiptCleared)
 					{
-						if (bCurrencyReceiptCleared) FinalizeInventory();
+						if (bCurrencyReceiptCleared)
+						{
+							FinalizeInventory();
+							return;
+						}
+						if (UShopSubsystem* Subsystem = WeakThis.Get())
+						{
+							Subsystem->ActivePurchaseTransactions.Remove(TransactionId);
+						}
+						if (Callback) Callback(false);
 					});
 				return;
 			}

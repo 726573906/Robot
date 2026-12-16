@@ -826,33 +826,43 @@ void USaveGameSubsystem::FinishLocalWrite(const FString& Key, const bool bSuccee
 	Pending->Requests.RemoveAt(0);
 	Pending->bWriteActive = false;
 	TArray<FRobotLocalWriteCallback> CancelledCompletions;
-	if (bRevisionConflict)
+	// 任一写入失败后，后续请求是在失败事务尚未回滚时提前序列化的，不能继续落盘。
+	// 统一取消并回调失败，让各业务按自己的事务增量逆向恢复当前内存状态。
+	if (!bSucceeded)
 	{
 		for (FRobotLocalWriteRequest& Request : Pending->Requests)
 		{
 			CancelledCompletions.Add(MoveTemp(Request.Completion));
 		}
-		RevisionConflictedSaveKeys.Add(Key);
+		if (bRevisionConflict)
+		{
+			RevisionConflictedSaveKeys.Add(Key);
+		}
 		PendingLocalWrites.Remove(Key);
 	}
 	else if (Pending->Requests.IsEmpty())
 	{
 		PendingLocalWrites.Remove(Key);
 	}
+	if (!bSucceeded)
+	{
+		// 后加入的快照包含前面事务的结果，失败时必须按栈顺序先撤销后续事务。
+		for (int32 Index = CancelledCompletions.Num() - 1; Index >= 0; --Index)
+		{
+			if (CancelledCompletions[Index])
+			{
+				CancelledCompletions[Index](false, bRevisionConflict);
+			}
+		}
+		if (Completion)
+		{
+			Completion(false, bRevisionConflict);
+		}
+		return;
+	}
 	if (Completion)
 	{
-		Completion(bSucceeded, bRevisionConflict);
-	}
-	for (FRobotLocalWriteCallback& CancelledCompletion : CancelledCompletions)
-	{
-		if (CancelledCompletion)
-		{
-			CancelledCompletion(false, true);
-		}
-	}
-	if (bRevisionConflict)
-	{
-		return;
+		Completion(true, false);
 	}
 	if (FRobotPendingLocalWrites* Remaining = PendingLocalWrites.Find(Key))
 	{

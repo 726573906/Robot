@@ -27,7 +27,8 @@ public:
 	void RegisterChest(UTreasureChestComponent* TreasureChest);
 	void UnregisterChest(UTreasureChestComponent* TreasureChest);
 	void GetTreasureRandomItems(UTreasureChestComponent* TreasureChest, TArray<FItemData>& Items);
-	void SetChestData(const FTreasureChestData& TreasureChestData);
+	void SetChestData(const FTreasureChestData& TreasureChestData,
+		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	bool GetChestData(const FString& UniqueId, FTreasureChestData& OutData);
 	/** 删除动态尸体/容器的奖励存档；有进行中的事务时拒绝删除。 */
 	bool Server_RemoveChest(const FString& UniqueId);

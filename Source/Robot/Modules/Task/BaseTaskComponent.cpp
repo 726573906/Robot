@@ -138,6 +138,23 @@ bool UTaskSaveGame::ValidateSaveData() const
 			return false;
 		}
 	}
+	for (const TPair<FName, FPurificationTransactionJournal>& Pair : PendingPurifications)
+	{
+		const FPurificationTransactionJournal& Journal = Pair.Value;
+		if (Pair.Key.IsNone() || Journal.PurificationId != Pair.Key || Journal.TransactionId.IsEmpty()
+			|| !Journal.UserId.IsValid() || Journal.TaskId.IsEmpty() || Journal.ItemChanges.IsEmpty()
+			|| !RobotSaveDataValidation::AreItemEntriesValid(Journal.OriginalItems))
+		{
+			return false;
+		}
+		for (const FItemData& Change : Journal.ItemChanges)
+		{
+			if (Change.ItemId.IsEmpty() || Change.Count >= 0 || Change.Count == MIN_int64)
+			{
+				return false;
+			}
+		}
+	}
 	return true;
 }
 
@@ -1247,6 +1264,10 @@ void UTaskSubsystem::EnsureWorldTasksLoaded()
 		bWorldTasksReady = WorldSave != nullptr;
 		if (WorldSave)
 		{
+			for (const TPair<FName, FPurificationTransactionJournal>& Pending : WorldSave->PendingPurifications)
+			{
+				PendingPurificationIds.Add(Pending.Key);
+			}
 			for (const TPair<FString, FTaskProgress>& Pair : WorldSave->WorldTaskProgress)
 			{
 				ApplyWorldTaskProgressToPlayers(Pair.Key, Pair.Value);
@@ -1298,8 +1319,10 @@ void UTaskSubsystem::Server_SubmitPurification(const FUniqueNetIdRepl& UserId, c
 	EnsureWorldTasksLoaded();
 	UDataAssetSubsystem* Assets = GetGameInstance() ? GetGameInstance()->GetSubsystem<UDataAssetSubsystem>() : nullptr;
 	UTaskConfigDataAsset* ConfigAsset = nullptr;
-	if (!bWorldTasksReady || !UserId.IsValid() || PurificationId.IsNone()
-		|| PendingPurificationIds.Contains(PurificationId) || IsPurificationCompleted(PurificationId)
+	UTaskSaveGame* WorldSave = GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl());
+	if (!bWorldTasksReady || !UserId.IsValid() || PurificationId.IsNone() || !WorldSave
+		|| PendingPurificationIds.Contains(PurificationId)
+		|| WorldSave->PendingPurifications.Contains(PurificationId) || IsPurificationCompleted(PurificationId)
 		|| !Assets || !Assets->GetConfigDataAsset(UTaskConfigDataAsset::GetTaskConfigDataAssetName(), ConfigAsset)
 		|| !ConfigAsset || !ConfigAsset->PurificationConfigDataTable)
 	{
@@ -1362,63 +1385,179 @@ void UTaskSubsystem::Server_SubmitPurification(const FUniqueNetIdRepl& UserId, c
 	}
 	const FString TransactionId = FString::Printf(TEXT("Purification|%s|%s"),
 		*PurificationId.ToString(), *RobotPlayerIdentity::MakeKey(UserId));
-	const FString TaskId = Config->TaskId;
+	FPurificationTransactionJournal Journal;
+	Journal.TransactionId = TransactionId;
+	Journal.UserId = UserId;
+	Journal.PurificationId = PurificationId;
+	Journal.TaskId = Config->TaskId;
+	Journal.ItemChanges = Changes;
+	Journal.OriginalItems = OriginalItems;
+	WorldSave->PendingPurifications.Add(PurificationId, Journal);
 	const TWeakObjectPtr<UTaskSubsystem> WeakThis(this);
-	Inventory->ApplyInventoryBatchTransaction(UserId, TransactionId, Changes,
-		[WeakThis, UserId, PurificationId, TaskId, TransactionId, OriginalItems, Callback](const bool bInventorySaved)
+	Server_SaveSaveGame(FUniqueNetIdRepl(), WorldSave,
+		[WeakThis, UserId, PurificationId, Callback](const bool bPrepared)
 	{
 		UTaskSubsystem* Subsystem = WeakThis.Get();
-		if (!Subsystem || !bInventorySaved)
+		if (!Subsystem || !bPrepared)
 		{
-			if (Subsystem) Subsystem->PendingPurificationIds.Remove(PurificationId);
+			if (Subsystem)
+			{
+				Subsystem->PendingPurificationIds.Remove(PurificationId);
+				if (UTaskSaveGame* Save = Subsystem->GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl()))
+				{
+					Save->PendingPurifications.Remove(PurificationId);
+				}
+			}
 			if (Callback) Callback(false);
 			return;
 		}
-		UTaskSaveGame* WorldSave = Subsystem->GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl());
-		if (!WorldSave)
+		Subsystem->ContinuePurification(UserId, PurificationId, Callback);
+	});
+}
+
+void UTaskSubsystem::ContinuePurification(const FUniqueNetIdRepl& UserId, const FName PurificationId,
+	const FRobotWriteSaveCallback& Callback)
+{
+	UTaskSaveGame* WorldSave = GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl());
+	FPurificationTransactionJournal* Journal = WorldSave
+		? WorldSave->PendingPurifications.Find(PurificationId) : nullptr;
+	UInventorySubsystem* Inventory = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	if (!WorldSave || !Journal || !Inventory || !RobotPlayerIdentity::Matches(Journal->UserId, UserId))
+	{
+		PendingPurificationIds.Remove(PurificationId);
+		if (Callback) Callback(false);
+		return;
+	}
+	PendingPurificationIds.Add(PurificationId);
+	if (!Journal->bInventoryCommitted)
+	{
+		const FString TransactionId = Journal->TransactionId;
+		const TWeakObjectPtr<UTaskSubsystem> WeakThis(this);
+		Inventory->ApplyInventoryBatchTransaction(UserId, TransactionId, Journal->ItemChanges,
+			[WeakThis, UserId, PurificationId, Callback](const bool bInventorySaved)
 		{
-			Subsystem->PendingPurificationIds.Remove(PurificationId);
-			if (UInventorySubsystem* CurrentInventory = Subsystem->GetGameInstance()
-				? Subsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr)
-			{
-				CurrentInventory->RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems, Callback);
-			}
-			else if (Callback) Callback(false);
-			return;
-		}
-		FTaskProgress& Progress = WorldSave->WorldTaskProgress.FindOrAdd(TaskId);
-		Progress.TaskId = TaskId;
-		Progress.Progress = 1;
-		Progress.State = ETaskState::Completed;
-		Subsystem->Server_SaveSaveGame(FUniqueNetIdRepl(), WorldSave,
-			[WeakThis, UserId, PurificationId, TaskId, Progress, TransactionId, OriginalItems, Callback](const bool bWorldSaved)
-		{
-			UTaskSubsystem* Current = WeakThis.Get();
-			UInventorySubsystem* InventorySubsystem = Current && Current->GetGameInstance()
-				? Current->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
-			if (!Current || !InventorySubsystem)
+			UTaskSubsystem* Subsystem = WeakThis.Get();
+			UTaskSaveGame* Save = Subsystem
+				? Subsystem->GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl()) : nullptr;
+			FPurificationTransactionJournal* CurrentJournal = Save
+				? Save->PendingPurifications.Find(PurificationId) : nullptr;
+			if (!Subsystem || !Save || !CurrentJournal)
 			{
 				if (Callback) Callback(false);
 				return;
 			}
-			Current->PendingPurificationIds.Remove(PurificationId);
-			if (!bWorldSaved)
+			if (!bInventorySaved)
 			{
-				if (UTaskSaveGame* WorldSave = Current->GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl()))
-				{
-					WorldSave->WorldTaskProgress.Remove(TaskId);
-				}
-				InventorySubsystem->RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems, Callback);
+				Save->PendingPurifications.Remove(PurificationId);
+				Subsystem->Server_SaveSaveGame(FUniqueNetIdRepl(), Save,
+					[WeakThis, PurificationId, Callback](const bool)
+					{
+						if (UTaskSubsystem* Current = WeakThis.Get())
+						{
+							Current->PendingPurificationIds.Remove(PurificationId);
+						}
+						if (Callback) Callback(false);
+					});
 				return;
 			}
-			// Dispatch the committed gameplay event before mirroring the shared completion so
-			// the submitting player's normal task completion hooks run exactly once.
+			CurrentJournal->bInventoryCommitted = true;
+			Subsystem->Server_SaveSaveGame(FUniqueNetIdRepl(), Save,
+				[WeakThis, UserId, PurificationId, Callback](const bool bPhaseSaved)
+				{
+					if (UTaskSubsystem* Current = WeakThis.Get())
+					{
+						if (bPhaseSaved) Current->ContinuePurification(UserId, PurificationId, Callback);
+						else
+						{
+							Current->PendingPurificationIds.Remove(PurificationId);
+							if (Callback) Callback(false);
+						}
+					}
+				});
+		});
+		return;
+	}
+
+	FTaskProgress& Progress = WorldSave->WorldTaskProgress.FindOrAdd(Journal->TaskId);
+	Progress.TaskId = Journal->TaskId;
+	Progress.Progress = 1;
+	Progress.State = ETaskState::Completed;
+	const FString TaskId = Journal->TaskId;
+	const TWeakObjectPtr<UTaskSubsystem> WeakThis(this);
+	Server_SaveSaveGame(FUniqueNetIdRepl(), WorldSave,
+		[WeakThis, UserId, PurificationId, TaskId, Progress, Callback](const bool bWorldSaved)
+		{
+			UTaskSubsystem* Current = WeakThis.Get();
+			if (!Current || !bWorldSaved)
+			{
+				if (Current) Current->PendingPurificationIds.Remove(PurificationId);
+				if (Callback) Callback(false);
+				return;
+			}
 			Current->Server_NotifyGameplayEvent(UserId, RobotTaskEvents::Purify, PurificationId.ToString());
 			Current->ApplyWorldTaskProgressToPlayers(TaskId, Progress);
-			InventorySubsystem->FinalizeInventoryTransaction(UserId, TransactionId);
-			if (Callback) Callback(true);
+			Current->FinishPurification(UserId, PurificationId, Callback);
 		});
-	});
+}
+
+void UTaskSubsystem::FinishPurification(const FUniqueNetIdRepl& UserId, const FName PurificationId,
+	const FRobotWriteSaveCallback& Callback)
+{
+	UTaskSaveGame* WorldSave = GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl());
+	const FPurificationTransactionJournal* Journal = WorldSave
+		? WorldSave->PendingPurifications.Find(PurificationId) : nullptr;
+	UInventorySubsystem* Inventory = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
+	if (!WorldSave || !Journal || !Inventory)
+	{
+		PendingPurificationIds.Remove(PurificationId);
+		if (Callback) Callback(false);
+		return;
+	}
+	const FString TransactionId = Journal->TransactionId;
+	const TWeakObjectPtr<UTaskSubsystem> WeakThis(this);
+	Inventory->FinalizeInventoryTransaction(UserId, TransactionId,
+		[WeakThis, PurificationId, Callback](const bool bFinalized)
+		{
+			UTaskSubsystem* Subsystem = WeakThis.Get();
+			UTaskSaveGame* Save = Subsystem
+				? Subsystem->GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl()) : nullptr;
+			if (!Subsystem || !Save || !bFinalized)
+			{
+				if (Subsystem) Subsystem->PendingPurificationIds.Remove(PurificationId);
+				if (Callback) Callback(false);
+				return;
+			}
+			Save->PendingPurifications.Remove(PurificationId);
+			Subsystem->Server_SaveSaveGame(FUniqueNetIdRepl(), Save,
+				[WeakThis, PurificationId, Callback](const bool bCleared)
+				{
+					if (UTaskSubsystem* Current = WeakThis.Get())
+					{
+						Current->PendingPurificationIds.Remove(PurificationId);
+					}
+					if (Callback) Callback(bCleared);
+				});
+		});
+}
+
+void UTaskSubsystem::RecoverPendingPurifications(const FUniqueNetIdRepl& UserId)
+{
+	UTaskSaveGame* WorldSave = GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl());
+	if (!WorldSave || !UserId.IsValid()) return;
+	TArray<FName> PurificationIds;
+	for (const TPair<FName, FPurificationTransactionJournal>& Pair : WorldSave->PendingPurifications)
+	{
+		if (RobotPlayerIdentity::Matches(Pair.Value.UserId, UserId))
+		{
+			PurificationIds.Add(Pair.Key);
+		}
+	}
+	for (const FName PurificationId : PurificationIds)
+	{
+		ContinuePurification(UserId, PurificationId, FRobotWriteSaveCallback());
+	}
 }
 
 UBaseTaskComponent* UTaskSubsystem::FindTaskComponent(const FUniqueNetIdRepl& UserId,
@@ -1741,6 +1880,7 @@ void UTaskSubsystem::OnServerPlayerReady(const FUniqueNetIdRepl& UserId, const b
 	{
 		Init(UserId);
 		RecoverPendingItemConsumptions(UserId);
+		RecoverPendingPurifications(UserId);
 		if (UCurrencySubsystem* Currency = GetGameInstance()->GetSubsystem<UCurrencySubsystem>())
 		{
 			Server_NotifyGameplayEvent(UserId, RobotTaskEvents::Currency,

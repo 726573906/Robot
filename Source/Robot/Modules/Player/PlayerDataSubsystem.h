@@ -21,6 +21,15 @@ public:
 	void Server_SaveRuntimeData(const FUniqueNetIdRepl& UserId,
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	void Server_QueueRuntimeDataSave(const FUniqueNetIdRepl& UserId);
+	void Server_SaveRuntimeDataWithRecoveryReceipt(const FUniqueNetIdRepl& UserId,
+		const FString& TransactionId, const FRobotWriteSaveCallback& Callback);
+	bool HasAppliedRecoveryItemTransaction(const FUniqueNetIdRepl& UserId,
+		const FString& TransactionId) const;
+	void RemoveRecoveryItemTransactionReceipt(const FUniqueNetIdRepl& UserId,
+		const FString& TransactionId);
+	bool IsRuntimeDataLoaded(const FUniqueNetIdRepl& UserId) const;
+	void EnsureRuntimeDataLoaded(const FUniqueNetIdRepl& UserId,
+		const FRobotWriteSaveCallback& Callback);
 	/** 角色 Pawn 创建完成后重试应用已加载的运行时数据，消除登录回调顺序依赖。 */
 	void Server_OnPlayerCharacterActivated(const FUniqueNetIdRepl& UserId);
 	void Server_ApplyBuildingAttributeRepair(const FUniqueNetIdRepl& UserId, const FString& TransactionId,

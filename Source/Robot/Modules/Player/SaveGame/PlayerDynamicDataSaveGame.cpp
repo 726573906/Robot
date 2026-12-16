@@ -40,6 +40,15 @@ bool UPlayerDynamicDataSaveGame::ValidateSaveData() const
 			|| BuildingRepairTransactions.Contains(TransactionId)) return false;
 		BuildingRepairTransactions.Add(TransactionId);
 	}
+	if (RuntimeData.AppliedRecoveryItemTransactionIds.Num() > 256) return false;
+	TSet<FString> RecoveryTransactions;
+	for (const FString& TransactionId : RuntimeData.AppliedRecoveryItemTransactionIds)
+	{
+		FGuid ParsedTransaction;
+		if (!FGuid::Parse(TransactionId, ParsedTransaction)
+			|| RecoveryTransactions.Contains(TransactionId)) return false;
+		RecoveryTransactions.Add(TransactionId);
+	}
 	if (!RuntimeData.bHasTemperature && !RuntimeData.ActiveBuffs.IsEmpty()) return false;
 	for (const FActiveRobotBuff& Buff : RuntimeData.ActiveBuffs)
 	{

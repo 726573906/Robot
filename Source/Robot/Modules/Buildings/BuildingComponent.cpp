@@ -424,6 +424,7 @@ void UBuildingComponent::Req_CreateBuildingOnServer_Implementation(const FString
 	const bool bCanStart = RobotPlayerComponentUtil::CanPerformGameplayActions(this)
 		&& IsRequestIdValid(RequestId) && !bServerBuildingTransactionPending
 		&& AuthenticatedUserId.IsValid() && !PlayerAccountId.IsEmpty() && !IsRequestRateLimited()
+		&& IsLocationNearPlayer(Transform.GetLocation())
 		&& Server_CheckCreateBuilding(ItemId, Transform, ParentUniqueId,
 			OutChangeCount, OutSlot, ItemValue);
 	if (!bCanStart)

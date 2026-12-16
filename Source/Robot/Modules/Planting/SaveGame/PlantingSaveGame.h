@@ -11,5 +11,6 @@ class ROBOT_API UPlantingSaveGame : public UBaseSaveGame
 public:
 	UPROPERTY() TMap<FString, FPlantingBuildingState> Planters;
 	UPROPERTY() TMap<FString, FSeedHybridBuildingState> Hybridizers;
+	UPROPERTY() TMap<FString, FPlantingTransactionJournal> PendingTransactions;
 	virtual bool ValidateSaveData() const override;
 };

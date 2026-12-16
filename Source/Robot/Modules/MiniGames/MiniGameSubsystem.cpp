@@ -85,13 +85,23 @@ void UMiniGameSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UMiniGameSubsystem::Deinitialize()
 {
-	StopStockTimer();
-	if (ActiveComponent.IsValid())
+	if (GetWorld())
 	{
-		ReleaseActiveGame(ActiveComponent.Get());
+		for (const TPair<FString, FTimerHandle>& Pair : StockTimers)
+		{
+			FTimerHandle Timer = Pair.Value;
+			GetWorld()->GetTimerManager().ClearTimer(Timer);
+		}
 	}
-	ActiveComponent.Reset();
-	ActiveUserId = FUniqueNetIdRepl();
+	const TMap<FString, TWeakObjectPtr<UMiniGameComponent>> Components = ActiveComponents;
+	for (const TPair<FString, TWeakObjectPtr<UMiniGameComponent>>& Pair : Components)
+	{
+		if (UMiniGameComponent* Component = Pair.Value.Get()) ReleaseActiveGame(Component);
+	}
+	ActiveComponents.Reset();
+	ActiveGameTypes.Reset();
+	PendingOperationUsers.Reset();
+	StockTimers.Reset();
 	Super::Deinitialize();
 }
 
@@ -147,8 +157,27 @@ bool UMiniGameSubsystem::IsServerComponent(UMiniGameComponent* Component) const
 bool UMiniGameSubsystem::IsActiveOwner(UMiniGameComponent* Component) const
 {
 	const FUniqueNetIdRepl UserId = GetUserId(Component);
-	return IsServerComponent(Component) && ActiveComponent.Get() == Component
-		&& ActiveUserId.IsValid() && RobotPlayerIdentity::Matches(ActiveUserId, UserId);
+	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
+	const TWeakObjectPtr<UMiniGameComponent>* Active = ActiveComponents.Find(UserKey);
+	return IsServerComponent(Component) && !UserKey.IsEmpty() && Active && Active->Get() == Component;
+}
+
+bool UMiniGameSubsystem::HasActiveGame(UMiniGameComponent* Component) const
+{
+	return ActiveComponents.Contains(RobotPlayerIdentity::MakeKey(GetUserId(Component)));
+}
+
+bool UMiniGameSubsystem::IsOperationPending(UMiniGameComponent* Component) const
+{
+	return PendingOperationUsers.Contains(RobotPlayerIdentity::MakeKey(GetUserId(Component)));
+}
+
+void UMiniGameSubsystem::SetOperationPending(UMiniGameComponent* Component, const bool bPending)
+{
+	const FString UserKey = RobotPlayerIdentity::MakeKey(GetUserId(Component));
+	if (UserKey.IsEmpty()) return;
+	if (bPending) PendingOperationUsers.Add(UserKey);
+	else PendingOperationUsers.Remove(UserKey);
 }
 
 void UMiniGameSubsystem::SendResult(UMiniGameComponent* Component, const EMiniGameResult Result) const
@@ -198,11 +227,12 @@ void UMiniGameSubsystem::ResetRoundState(UMiniGameComponent* Component) const
 
 void UMiniGameSubsystem::ReleaseActiveGame(UMiniGameComponent* Component)
 {
-	if (ActiveComponent.Get() != Component)
+	if (!IsActiveOwner(Component))
 	{
 		return;
 	}
-	StopStockTimer();
+	const FString UserKey = RobotPlayerIdentity::MakeKey(GetUserId(Component));
+	StopStockTimer(Component);
 	if (ARobotPlayerState* PlayerState = GetPlayerState(Component))
 	{
 		PlayerState->Server_UnlockMiniGame();
@@ -215,10 +245,9 @@ void UMiniGameSubsystem::ReleaseActiveGame(UMiniGameComponent* Component)
 		Component->StockInvested = 0;
 		Component->NotifyStateChanged();
 	}
-	ActiveComponent.Reset();
-	ActiveUserId = FUniqueNetIdRepl();
-	ActiveGameType = EMiniGameType::None;
-	bOperationPending = false;
+	ActiveComponents.Remove(UserKey);
+	ActiveGameTypes.Remove(UserKey);
+	PendingOperationUsers.Remove(UserKey);
 }
 
 void UMiniGameSubsystem::Server_EnterGame(UMiniGameComponent* Component, const EMiniGameType GameType)
@@ -228,11 +257,18 @@ void UMiniGameSubsystem::Server_EnterGame(UMiniGameComponent* Component, const E
 		SendResult(Component, EMiniGameResult::InvalidRequest);
 		return;
 	}
-	if (ActiveComponent.IsValid())
+	const FString UserKey = RobotPlayerIdentity::MakeKey(GetUserId(Component));
+	if (const TWeakObjectPtr<UMiniGameComponent>* Existing = ActiveComponents.Find(UserKey))
 	{
-		const bool bSameGame = ActiveComponent.Get() == Component && ActiveGameType == GameType;
-		SendResult(Component, bSameGame ? EMiniGameResult::Success : EMiniGameResult::Busy);
-		return;
+		if (Existing->IsValid())
+		{
+			const bool bSameGame = Existing->Get() == Component && ActiveGameTypes.FindRef(UserKey) == GameType;
+			SendResult(Component, bSameGame ? EMiniGameResult::Success : EMiniGameResult::Busy);
+			return;
+		}
+		ActiveComponents.Remove(UserKey);
+		ActiveGameTypes.Remove(UserKey);
+		PendingOperationUsers.Remove(UserKey);
 	}
 	ARobotPlayerState* PlayerState = GetPlayerState(Component);
 	const FUniqueNetIdRepl UserId = GetUserId(Component);
@@ -251,9 +287,8 @@ void UMiniGameSubsystem::Server_EnterGame(UMiniGameComponent* Component, const E
 		SendResult(Component, EMiniGameResult::Locked);
 		return;
 	}
-	ActiveComponent = Component;
-	ActiveUserId = UserId;
-	ActiveGameType = GameType;
+	ActiveComponents.Add(UserKey, Component);
+	ActiveGameTypes.Add(UserKey, GameType);
 	SetInitialState(Component, GameType);
 	if (GameType == EMiniGameType::Stock)
 	{
@@ -266,7 +301,7 @@ void UMiniGameSubsystem::Server_ExitGame(UMiniGameComponent* Component)
 {
 	if (!IsActiveOwner(Component))
 	{
-		SendResult(Component, ActiveComponent.IsValid() ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
+		SendResult(Component, HasActiveGame(Component) ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
 		return;
 	}
 	ExitGameInternal(Component, [WeakThis = TWeakObjectPtr<UMiniGameSubsystem>(this), WeakComponent = TWeakObjectPtr<UMiniGameComponent>(Component)](const bool bSucceeded)
@@ -301,7 +336,7 @@ void UMiniGameSubsystem::Server_StartGame(UMiniGameComponent* Component)
 {
 	if (!IsActiveOwner(Component))
 	{
-		SendResult(Component, ActiveComponent.IsValid() ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
+		SendResult(Component, HasActiveGame(Component) ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
 		return;
 	}
 	if (Component->Phase == EMiniGamePhase::Ended || Component->Phase == EMiniGamePhase::None)
@@ -322,7 +357,7 @@ void UMiniGameSubsystem::Server_EndGame(UMiniGameComponent* Component)
 {
 	if (!IsActiveOwner(Component))
 	{
-		SendResult(Component, ActiveComponent.IsValid() ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
+		SendResult(Component, HasActiveGame(Component) ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
 		return;
 	}
 	if (Component->GameType == EMiniGameType::Stock && Component->StockInvested > 0)
@@ -330,7 +365,7 @@ void UMiniGameSubsystem::Server_EndGame(UMiniGameComponent* Component)
 		SettleStock(Component, false, true);
 		return;
 	}
-	StopStockTimer();
+	StopStockTimer(Component);
 	Component->Phase = EMiniGamePhase::Ended;
 	Component->NotifyStateChanged();
 	SendResult(Component, EMiniGameResult::Success);
@@ -340,10 +375,10 @@ void UMiniGameSubsystem::Server_ResetGame(UMiniGameComponent* Component)
 {
 	if (!IsActiveOwner(Component))
 	{
-		SendResult(Component, ActiveComponent.IsValid() ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
+		SendResult(Component, HasActiveGame(Component) ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
 		return;
 	}
-	if (bOperationPending || (Component->GameType == EMiniGameType::Stock && Component->Phase == EMiniGamePhase::Running))
+	if (IsOperationPending(Component) || (Component->GameType == EMiniGameType::Stock && Component->Phase == EMiniGamePhase::Running))
 	{
 		SendResult(Component, EMiniGameResult::Busy);
 		return;
@@ -359,7 +394,7 @@ void UMiniGameSubsystem::Server_ResetGame(UMiniGameComponent* Component)
 void UMiniGameSubsystem::ApplyCurrencyDelta(UMiniGameComponent* Component, const int64 Delta,
 	const FMiniGameCurrencyCallback& Callback)
 {
-	if (!IsActiveOwner(Component) || Delta == MIN_int64 || bOperationPending)
+	if (!IsActiveOwner(Component) || Delta == MIN_int64 || IsOperationPending(Component))
 	{
 		if (Callback) Callback(false);
 		return;
@@ -376,11 +411,12 @@ void UMiniGameSubsystem::ApplyCurrencyDelta(UMiniGameComponent* Component, const
 		if (Callback) Callback(false);
 		return;
 	}
-	bOperationPending = true;
+	SetOperationPending(Component, true);
 	const FString TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
 	const TWeakObjectPtr<UMiniGameSubsystem> WeakThis(this);
+	const TWeakObjectPtr<UMiniGameComponent> WeakComponent(Component);
 	Currency->ApplyCurrencyTransaction(UserId, TransactionId, Delta,
-		[WeakThis, UserId, TransactionId, Callback](const bool bApplied)
+		[WeakThis, WeakComponent, UserId, TransactionId, Callback](const bool bApplied)
 		{
 			UMiniGameSubsystem* Subsystem = WeakThis.Get();
 			if (!Subsystem)
@@ -389,7 +425,7 @@ void UMiniGameSubsystem::ApplyCurrencyDelta(UMiniGameComponent* Component, const
 			}
 			if (!bApplied)
 			{
-				Subsystem->bOperationPending = false;
+				Subsystem->SetOperationPending(WeakComponent.Get(), false);
 				if (Callback) Callback(false);
 				return;
 			}
@@ -397,16 +433,16 @@ void UMiniGameSubsystem::ApplyCurrencyDelta(UMiniGameComponent* Component, const
 				? Subsystem->GetGameInstance()->GetSubsystem<UCurrencySubsystem>() : nullptr;
 			if (!CurrencySubsystem)
 			{
-				Subsystem->bOperationPending = false;
+				Subsystem->SetOperationPending(WeakComponent.Get(), false);
 				if (Callback) Callback(false);
 				return;
 			}
 			CurrencySubsystem->FinalizeCurrencyTransaction(UserId, TransactionId,
-				[WeakThis, Callback](const bool bFinalized)
+				[WeakThis, WeakComponent, Callback](const bool bFinalized)
 				{
 					if (UMiniGameSubsystem* Current = WeakThis.Get())
 					{
-						Current->bOperationPending = false;
+						Current->SetOperationPending(WeakComponent.Get(), false);
 						if (Callback) Callback(bFinalized);
 					}
 				});
@@ -417,7 +453,7 @@ void UMiniGameSubsystem::Server_PlaySlot(UMiniGameComponent* Component, const in
 {
 	if (!IsActiveOwner(Component) || Component->GameType != EMiniGameType::Slot)
 	{
-		SendResult(Component, ActiveComponent.IsValid() ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
+		SendResult(Component, HasActiveGame(Component) ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
 		return;
 	}
 	if (Component->Phase != EMiniGamePhase::Running)
@@ -425,9 +461,9 @@ void UMiniGameSubsystem::Server_PlaySlot(UMiniGameComponent* Component, const in
 		SendResult(Component, EMiniGameResult::NotRunning);
 		return;
 	}
-	if (Bet <= 0 || bOperationPending)
+	if (Bet <= 0 || IsOperationPending(Component))
 	{
-		SendResult(Component, bOperationPending ? EMiniGameResult::Busy : EMiniGameResult::InvalidRequest);
+		SendResult(Component, IsOperationPending(Component) ? EMiniGameResult::Busy : EMiniGameResult::InvalidRequest);
 		return;
 	}
 	const FUniqueNetIdRepl UserId = GetUserId(Component);
@@ -447,7 +483,7 @@ void UMiniGameSubsystem::Server_PlayKeno(UMiniGameComponent* Component, const in
 {
 	if (!IsActiveOwner(Component) || Component->GameType != EMiniGameType::Keno)
 	{
-		SendResult(Component, ActiveComponent.IsValid() ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
+		SendResult(Component, HasActiveGame(Component) ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
 		return;
 	}
 	if (Component->Phase != EMiniGamePhase::Running)
@@ -465,9 +501,9 @@ void UMiniGameSubsystem::Server_PlayKeno(UMiniGameComponent* Component, const in
 		}
 		UniqueSelection.Add(Number);
 	}
-	if (Bet <= 0 || UniqueSelection.Num() != 5 || bOperationPending)
+	if (Bet <= 0 || UniqueSelection.Num() != 5 || IsOperationPending(Component))
 	{
-		SendResult(Component, bOperationPending ? EMiniGameResult::Busy : EMiniGameResult::InvalidSelection);
+		SendResult(Component, IsOperationPending(Component) ? EMiniGameResult::Busy : EMiniGameResult::InvalidSelection);
 		return;
 	}
 	const FUniqueNetIdRepl UserId = GetUserId(Component);
@@ -497,7 +533,7 @@ void UMiniGameSubsystem::Server_PlayRoulette(UMiniGameComponent* Component, cons
 {
 	if (!IsActiveOwner(Component) || Component->GameType != EMiniGameType::Roulette)
 	{
-		SendResult(Component, ActiveComponent.IsValid() ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
+		SendResult(Component, HasActiveGame(Component) ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
 		return;
 	}
 	if (Component->Phase != EMiniGamePhase::Running)
@@ -510,9 +546,9 @@ void UMiniGameSubsystem::Server_PlayRoulette(UMiniGameComponent* Component, cons
 		SendResult(Component, EMiniGameResult::InvalidSelection);
 		return;
 	}
-	if (Bet <= 0 || bOperationPending)
+	if (Bet <= 0 || IsOperationPending(Component))
 	{
-		SendResult(Component, bOperationPending ? EMiniGameResult::Busy : EMiniGameResult::InvalidRequest);
+		SendResult(Component, IsOperationPending(Component) ? EMiniGameResult::Busy : EMiniGameResult::InvalidRequest);
 		return;
 	}
 	const FUniqueNetIdRepl UserId = GetUserId(Component);
@@ -581,7 +617,7 @@ void UMiniGameSubsystem::Server_StockInvest(UMiniGameComponent* Component, const
 {
 	if (!IsActiveOwner(Component) || Component->GameType != EMiniGameType::Stock)
 	{
-		SendResult(Component, ActiveComponent.IsValid() ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
+		SendResult(Component, HasActiveGame(Component) ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
 		return;
 	}
 	if (Component->Phase != EMiniGamePhase::Running || Amount <= 0 || !IsValidRatio(Ratio))
@@ -589,9 +625,9 @@ void UMiniGameSubsystem::Server_StockInvest(UMiniGameComponent* Component, const
 		SendResult(Component, Component->Phase != EMiniGamePhase::Running ? EMiniGameResult::NotRunning : EMiniGameResult::InvalidRequest);
 		return;
 	}
-	if (bOperationPending || Amount > MAX_int64 / Ratio)
+	if (IsOperationPending(Component) || Amount > MAX_int64 / Ratio)
 	{
-		SendResult(Component, bOperationPending ? EMiniGameResult::Busy : EMiniGameResult::InvalidRequest);
+		SendResult(Component, IsOperationPending(Component) ? EMiniGameResult::Busy : EMiniGameResult::InvalidRequest);
 		return;
 	}
 	const int64 Stake = Amount * Ratio;
@@ -611,11 +647,14 @@ void UMiniGameSubsystem::Server_StockInvest(UMiniGameComponent* Component, const
 	}
 	const TWeakObjectPtr<UMiniGameSubsystem> WeakThis(this);
 	const TWeakObjectPtr<UMiniGameComponent> WeakComponent(Component);
-	ApplyCurrencyDelta(Component, -Stake, [WeakThis, WeakComponent, Stake, OldInvested, OldEntry](const bool bSucceeded)
+	SetOperationPending(Component, true);
+	Currency->ApplyStockInvestment(UserId, Stake,
+		[WeakThis, WeakComponent, Stake, OldInvested, OldEntry](const bool bSucceeded)
 	{
 		UMiniGameSubsystem* Subsystem = WeakThis.Get();
 		UMiniGameComponent* Current = WeakComponent.Get();
 		if (!Subsystem || !Current) return;
+		Subsystem->SetOperationPending(Current, false);
 		if (!bSucceeded)
 		{
 			Subsystem->SendResult(Current, EMiniGameResult::SaveFailed);
@@ -636,7 +675,7 @@ void UMiniGameSubsystem::Server_StockWithdraw(UMiniGameComponent* Component)
 {
 	if (!IsActiveOwner(Component) || Component->GameType != EMiniGameType::Stock)
 	{
-		SendResult(Component, ActiveComponent.IsValid() ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
+		SendResult(Component, HasActiveGame(Component) ? EMiniGameResult::NotOwner : EMiniGameResult::NotInGame);
 		return;
 	}
 	if (Component->Phase != EMiniGamePhase::Running || Component->StockInvested <= 0)
@@ -644,7 +683,7 @@ void UMiniGameSubsystem::Server_StockWithdraw(UMiniGameComponent* Component)
 		SendResult(Component, Component->Phase != EMiniGamePhase::Running ? EMiniGameResult::NotRunning : EMiniGameResult::InvalidRequest);
 		return;
 	}
-	if (bOperationPending)
+	if (IsOperationPending(Component))
 	{
 		SendResult(Component, EMiniGameResult::Busy);
 		return;
@@ -652,13 +691,23 @@ void UMiniGameSubsystem::Server_StockWithdraw(UMiniGameComponent* Component)
 	const int64 Invested = Component->StockInvested;
 	const int32 EntryValue = FMath::Max(1, Component->StockEntryValue);
 	const int64 Payout = SafeDoubleToInt64(static_cast<double>(Invested) * Component->StockValue / EntryValue);
+	const FUniqueNetIdRepl UserId = GetUserId(Component);
+	UCurrencySubsystem* Currency = GetGameInstance() ? GetGameInstance()->GetSubsystem<UCurrencySubsystem>() : nullptr;
+	if (!Currency || !UserId.IsValid())
+	{
+		SendResult(Component, EMiniGameResult::InvalidRequest);
+		return;
+	}
 	const TWeakObjectPtr<UMiniGameSubsystem> WeakThis(this);
 	const TWeakObjectPtr<UMiniGameComponent> WeakComponent(Component);
-	ApplyCurrencyDelta(Component, Payout, [WeakThis, WeakComponent, Payout](const bool bSucceeded)
+	SetOperationPending(Component, true);
+	Currency->SettleStockInvestment(UserId, Payout,
+		[WeakThis, WeakComponent, Payout](const bool bSucceeded)
 	{
 		UMiniGameSubsystem* Subsystem = WeakThis.Get();
 		UMiniGameComponent* Current = WeakComponent.Get();
 		if (!Subsystem || !Current) return;
+		Subsystem->SetOperationPending(Current, false);
 		if (!bSucceeded)
 		{
 			Subsystem->SendResult(Current, EMiniGameResult::SaveFailed);
@@ -675,24 +724,55 @@ void UMiniGameSubsystem::Server_StockWithdraw(UMiniGameComponent* Component)
 void UMiniGameSubsystem::StartStockTimer(UMiniGameComponent* Component)
 {
 	if (!Component || !GetWorld()) return;
-	StopStockTimer();
-	GetWorld()->GetTimerManager().SetTimer(StockTimer, this, &UMiniGameSubsystem::AdvanceStock, 3.0f, true);
+	StopStockTimer(Component);
+	const FString UserKey = RobotPlayerIdentity::MakeKey(GetUserId(Component));
+	if (UserKey.IsEmpty()) return;
+	FTimerHandle& Timer = StockTimers.FindOrAdd(UserKey);
+	const TWeakObjectPtr<UMiniGameSubsystem> WeakThis(this);
+	const TWeakObjectPtr<UMiniGameComponent> WeakComponent(Component);
+	GetWorld()->GetTimerManager().SetTimer(Timer,
+		[WeakThis, WeakComponent, UserKey]()
+		{
+			if (UMiniGameSubsystem* Subsystem = WeakThis.Get())
+			{
+				if (!WeakComponent.IsValid())
+				{
+					if (FTimerHandle* Existing = Subsystem->StockTimers.Find(UserKey))
+					{
+						if (Subsystem->GetWorld())
+						{
+							Subsystem->GetWorld()->GetTimerManager().ClearTimer(*Existing);
+						}
+						Subsystem->StockTimers.Remove(UserKey);
+					}
+					return;
+				}
+				Subsystem->AdvanceStock(WeakComponent);
+			}
+		}, 3.0f, true);
 }
 
-void UMiniGameSubsystem::StopStockTimer()
+void UMiniGameSubsystem::StopStockTimer(UMiniGameComponent* Component)
 {
-	if (GetWorld()) GetWorld()->GetTimerManager().ClearTimer(StockTimer);
-}
-
-void UMiniGameSubsystem::AdvanceStock()
-{
-	UMiniGameComponent* Component = ActiveComponent.Get();
-	if (!Component || ActiveGameType != EMiniGameType::Stock || Component->Phase != EMiniGamePhase::Running)
+	const FString UserKey = RobotPlayerIdentity::MakeKey(GetUserId(Component));
+	if (FTimerHandle* Timer = StockTimers.Find(UserKey))
 	{
-		StopStockTimer();
+		if (GetWorld()) GetWorld()->GetTimerManager().ClearTimer(*Timer);
+		StockTimers.Remove(UserKey);
+	}
+}
+
+void UMiniGameSubsystem::AdvanceStock(const TWeakObjectPtr<UMiniGameComponent> WeakComponent)
+{
+	UMiniGameComponent* Component = WeakComponent.Get();
+	const FString UserKey = RobotPlayerIdentity::MakeKey(GetUserId(Component));
+	if (!Component || ActiveGameTypes.FindRef(UserKey) != EMiniGameType::Stock
+		|| Component->Phase != EMiniGamePhase::Running)
+	{
+		StopStockTimer(Component);
 		return;
 	}
-	if (bOperationPending)
+	if (IsOperationPending(Component))
 	{
 		return;
 	}
@@ -713,7 +793,7 @@ void UMiniGameSubsystem::SettleStock(UMiniGameComponent* Component, const bool b
 		if (Callback) Callback(false);
 		return;
 	}
-	StopStockTimer();
+	StopStockTimer(Component);
 	const int64 Invested = Component->StockInvested;
 	const int32 EntryValue = FMath::Max(1, Component->StockEntryValue);
 	const int64 Payout = Invested > 0
@@ -729,11 +809,22 @@ void UMiniGameSubsystem::SettleStock(UMiniGameComponent* Component, const bool b
 	}
 	const TWeakObjectPtr<UMiniGameSubsystem> WeakThis(this);
 	const TWeakObjectPtr<UMiniGameComponent> WeakComponent(Component);
-	ApplyCurrencyDelta(Component, Payout, [WeakThis, WeakComponent, Payout, bReleaseAfter, bNotifyResult, Callback](const bool bSucceeded)
+	UCurrencySubsystem* Currency = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UCurrencySubsystem>() : nullptr;
+	if (!Currency)
+	{
+		if (bNotifyResult) SendResult(Component, EMiniGameResult::SaveFailed);
+		if (Callback) Callback(false);
+		return;
+	}
+	SetOperationPending(Component, true);
+	Currency->SettleStockInvestment(GetUserId(Component), Payout,
+		[WeakThis, WeakComponent, Payout, bReleaseAfter, bNotifyResult, Callback](const bool bSucceeded)
 	{
 		UMiniGameSubsystem* Subsystem = WeakThis.Get();
 		UMiniGameComponent* Current = WeakComponent.Get();
 		if (!Subsystem || !Current) return;
+		Subsystem->SetOperationPending(Current, false);
 		if (!bSucceeded)
 		{
 			if (bNotifyResult) Subsystem->SendResult(Current, EMiniGameResult::SaveFailed);
@@ -836,9 +927,11 @@ void UMiniGameSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 
 void UMiniGameSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 {
-	if (ActiveUserId.IsValid() && RobotPlayerIdentity::Matches(ActiveUserId, UserId) && ActiveComponent.IsValid())
+	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
+	if (const TWeakObjectPtr<UMiniGameComponent>* Active = ActiveComponents.Find(UserKey);
+		Active && Active->IsValid())
 	{
-		ExitGameInternal(ActiveComponent.Get(), [this, UserId](const bool bSucceeded)
+		ExitGameInternal(Active->Get(), [this, UserId](const bool bSucceeded)
 		{
 			if (UServerSubsystem* Server = GetGameInstance() ? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
 			{
@@ -849,6 +942,14 @@ void UMiniGameSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 	}
 	if (UServerSubsystem* Server = GetGameInstance() ? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
 	{
+		if (FTimerHandle* Timer = StockTimers.Find(UserKey); Timer && GetWorld())
+		{
+			GetWorld()->GetTimerManager().ClearTimer(*Timer);
+		}
+		StockTimers.Remove(UserKey);
+		ActiveComponents.Remove(UserKey);
+		ActiveGameTypes.Remove(UserKey);
+		PendingOperationUsers.Remove(UserKey);
 		Server->CompletePlayerSave(UserId, MiniGameSaveParticipant, true);
 	}
 }

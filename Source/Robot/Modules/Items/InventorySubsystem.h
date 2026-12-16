@@ -48,6 +48,16 @@ public:
 	void RecoverManualReviveTransaction(const FUniqueNetIdRepl& UserId,
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	FString GetPendingManualReviveTransactionId(const FUniqueNetIdRepl& UserId);
+	void BeginRecoveryItemTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
+		const FUniqueNetIdRepl& TargetUserId, const TArray<FItemData>& OriginalItems,
+		const FRobotWriteSaveCallback& Callback);
+	void CompleteRecoveryItemTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
+		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
+	void RollbackRecoveryItemTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
+		const TArray<FItemData>& OriginalItems,
+		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
+	void RecoverRecoveryItemTransactions(const FUniqueNetIdRepl& UserId);
+	void RetryPendingRecoveryItemTransactions();
 	void ApplyInventoryTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId, int32 TargetSlot,
 		const FString& ItemId, int64 ItemDelta, int32 ItemValue, const FRobotWriteSaveCallback& Callback,
 		bool bRequireExactValue = false);
@@ -85,11 +95,20 @@ protected:
 	virtual void Init(const FUniqueNetIdRepl& UserId) override;
 private:
 	ARobotPlayerState* FindPlayerState(const FUniqueNetIdRepl& UserId) const;
+	FString MakePendingTransactionKey(const FUniqueNetIdRepl& UserId, const FString& TransactionId) const;
+	bool JoinPendingTransaction(const FString& PendingKey, const FString& Signature,
+		const FRobotWriteSaveCallback& Callback);
+	void BeginPendingTransaction(const FString& PendingKey, const FString& Signature,
+		const FRobotWriteSaveCallback& Callback);
+	void CompletePendingTransaction(const FString& PendingKey, bool bSucceeded);
 	/** 把一组按槽位的增量施加到当前运行时背包与存档缓存；失败时恢复施加前的当前状态。 */
 	bool ApplyInventorySlotDelta(const FUniqueNetIdRepl& UserId, const TArray<FItemData>& Delta);
 	/** 只撤销本事务的增量并移除回执，不覆盖其他事务已成功应用的状态。 */
 	bool UndoInventoryTransactionDelta(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
 		const TArray<FItemData>& AppliedDelta);
+	TMap<FString, FString> PendingTransactionSignatures;
+	TMap<FString, TArray<FRobotWriteSaveCallback>> PendingTransactionCallbacks;
+	TMap<FString, FUniqueNetIdRepl> DeferredRecoveryItemPayers;
 
 	void BindServer(FSubsystemCollectionBase& Collection);
 

@@ -46,6 +46,9 @@ struct FPlayerRuntimeSaveData
 	FString ManualReviveTransactionId;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)
 	TArray<FString> AppliedBuildingRepairTransactionIds;
+	/** 已写入玩家运行态的恢复道具事务回执，用于和付款玩家背包日志对账。 */
+	UPROPERTY()
+	TArray<FString> AppliedRecoveryItemTransactionIds;
 };
 
 /** 保存玩家属性系统运行时快照的独立存档对象。 */

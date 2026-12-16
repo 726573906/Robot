@@ -13,10 +13,35 @@
 #include "Robot/Modules/Items/Data/ItemConfigDataAsset.h"
 #include "Robot/Modules/Items/InventoryComponent.h"
 #include "Robot/Modules/Login/ServerSubsystem.h"
+#include "Robot/Modules/Player/PlayerDataSubsystem.h"
 
 namespace
 {
 	const FName InventorySaveParticipant(TEXT("Inventory"));
+
+	FString MakeItemSignature(const int32 Slot, const FItemData& Item, const bool bExact)
+	{
+		TArray<FString> Attributes;
+		for (const TPair<FGameplayTag, float>& Pair : Item.AttributeValues)
+		{
+			Attributes.Add(FString::Printf(TEXT("%s=%.9g"), *Pair.Key.ToString(), Pair.Value));
+		}
+		Attributes.Sort();
+		return FString::Printf(TEXT("S:%d|I:%s|C:%lld|V:%d|E:%d|A:%s"), Slot, *Item.ItemId,
+			Item.Count, Item.Value, bExact ? 1 : 0, *FString::Join(Attributes, TEXT(",")));
+	}
+
+	FString MakeBatchSignature(const TArray<FItemData>& Changes)
+	{
+		TArray<FString> Entries;
+		Entries.Reserve(Changes.Num());
+		for (const FItemData& Change : Changes)
+		{
+			Entries.Add(MakeItemSignature(Change.Slot, Change, false));
+		}
+		Entries.Sort();
+		return FString::Join(Entries, TEXT(";"));
+	}
 }
 
 void UInventorySubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -153,6 +178,51 @@ ARobotPlayerState* UInventorySubsystem::FindPlayerState(const FUniqueNetIdRepl& 
 		}
 	}
 	return nullptr;
+}
+
+FString UInventorySubsystem::MakePendingTransactionKey(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId) const
+{
+	return RobotPlayerIdentity::MakeKey(UserId) + TEXT("|") + TransactionId;
+}
+
+bool UInventorySubsystem::JoinPendingTransaction(const FString& PendingKey, const FString& Signature,
+	const FRobotWriteSaveCallback& Callback)
+{
+	const FString* ExistingSignature = PendingTransactionSignatures.Find(PendingKey);
+	if (!ExistingSignature)
+	{
+		return false;
+	}
+	if (*ExistingSignature != Signature)
+	{
+		if (Callback) Callback(false);
+		return true;
+	}
+	if (Callback) PendingTransactionCallbacks.FindOrAdd(PendingKey).Add(Callback);
+	return true;
+}
+
+void UInventorySubsystem::BeginPendingTransaction(const FString& PendingKey, const FString& Signature,
+	const FRobotWriteSaveCallback& Callback)
+{
+	PendingTransactionSignatures.Add(PendingKey, Signature);
+	if (Callback) PendingTransactionCallbacks.FindOrAdd(PendingKey).Add(Callback);
+}
+
+void UInventorySubsystem::CompletePendingTransaction(const FString& PendingKey, const bool bSucceeded)
+{
+	PendingTransactionSignatures.Remove(PendingKey);
+	TArray<FRobotWriteSaveCallback> Callbacks;
+	if (TArray<FRobotWriteSaveCallback>* Existing = PendingTransactionCallbacks.Find(PendingKey))
+	{
+		Callbacks = MoveTemp(*Existing);
+		PendingTransactionCallbacks.Remove(PendingKey);
+	}
+	for (FRobotWriteSaveCallback& Callback : Callbacks)
+	{
+		if (Callback) Callback(bSucceeded);
+	}
 }
 
 void UInventorySubsystem::InitializePlayerInventory(ARobotPlayerState* PlayerState)
@@ -475,6 +545,139 @@ FString UInventorySubsystem::GetPendingManualReviveTransactionId(const FUniqueNe
 	return FString();
 }
 
+void UInventorySubsystem::BeginRecoveryItemTransaction(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const FUniqueNetIdRepl& TargetUserId,
+	const TArray<FItemData>& OriginalItems, const FRobotWriteSaveCallback& Callback)
+{
+	UItemSaveGame* SaveGame = GetSaveGame<UItemSaveGame>(UserId);
+	FGuid ParsedTransaction;
+	if (!SaveGame || !UserId.IsValid() || !TargetUserId.IsValid()
+		|| !FGuid::Parse(TransactionId, ParsedTransaction)
+		|| !RobotSaveDataValidation::AreItemEntriesValid(OriginalItems))
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	if (const FRecoveryItemTransactionJournal* Existing =
+		SaveGame->GetPendingRecoveryItemTransactions().Find(TransactionId))
+	{
+		if (Callback) Callback(RobotPlayerIdentity::Matches(Existing->TargetUserId, TargetUserId));
+		return;
+	}
+	FRecoveryItemTransactionJournal Journal;
+	Journal.TransactionId = TransactionId;
+	Journal.TargetUserId = TargetUserId;
+	Journal.OriginalItems = OriginalItems;
+	SaveGame->AddPendingRecoveryItemTransaction(Journal);
+	Server_SaveSaveGame(UserId, SaveGame, Callback);
+}
+
+void UInventorySubsystem::CompleteRecoveryItemTransaction(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const FRobotWriteSaveCallback& Callback)
+{
+	UItemSaveGame* SaveGame = GetSaveGame<UItemSaveGame>(UserId);
+	if (!SaveGame || !SaveGame->GetPendingRecoveryItemTransactions().Contains(TransactionId))
+	{
+		if (Callback) Callback(SaveGame != nullptr);
+		return;
+	}
+	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
+	FinalizeInventoryTransaction(UserId, TransactionId,
+		[WeakThis, UserId, TransactionId, Callback](const bool bFinalized)
+		{
+			UInventorySubsystem* Subsystem = WeakThis.Get();
+			UItemSaveGame* CurrentSave = Subsystem ? Subsystem->GetSaveGame<UItemSaveGame>(UserId) : nullptr;
+			if (!Subsystem || !CurrentSave || !bFinalized)
+			{
+				if (Callback) Callback(false);
+				return;
+			}
+			CurrentSave->RemovePendingRecoveryItemTransaction(TransactionId);
+			Subsystem->Server_SaveSaveGame(UserId, CurrentSave, Callback);
+		});
+}
+
+void UInventorySubsystem::RollbackRecoveryItemTransaction(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const TArray<FItemData>& OriginalItems,
+	const FRobotWriteSaveCallback& Callback)
+{
+	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
+	RollbackInventoryBatchTransaction(UserId, TransactionId, OriginalItems,
+		[WeakThis, UserId, TransactionId, Callback](const bool bRolledBack)
+		{
+			UInventorySubsystem* Subsystem = WeakThis.Get();
+			UItemSaveGame* CurrentSave = Subsystem ? Subsystem->GetSaveGame<UItemSaveGame>(UserId) : nullptr;
+			if (!Subsystem || !CurrentSave || !bRolledBack)
+			{
+				if (Callback) Callback(false);
+				return;
+			}
+			CurrentSave->RemovePendingRecoveryItemTransaction(TransactionId);
+			Subsystem->Server_SaveSaveGame(UserId, CurrentSave, Callback);
+		});
+}
+
+void UInventorySubsystem::RecoverRecoveryItemTransactions(const FUniqueNetIdRepl& UserId)
+{
+	UItemSaveGame* SaveGame = GetSaveGame<UItemSaveGame>(UserId);
+	if (!SaveGame || !UserId.IsValid()) return;
+	const TArray<FRecoveryItemTransactionJournal> Journals = [&SaveGame]()
+	{
+		TArray<FRecoveryItemTransactionJournal> Result;
+		SaveGame->GetPendingRecoveryItemTransactions().GenerateValueArray(Result);
+		return Result;
+	}();
+	for (const FRecoveryItemTransactionJournal& Journal : Journals)
+	{
+		UPlayerDataSubsystem* PlayerData = GetGameInstance()
+			? GetGameInstance()->GetSubsystem<UPlayerDataSubsystem>() : nullptr;
+		if (!PlayerData || !PlayerData->IsRuntimeDataLoaded(Journal.TargetUserId))
+		{
+			// 主动加载离线目标的运行态回执，避免付款玩家必须等待目标再次上线。
+			DeferredRecoveryItemPayers.Add(RobotPlayerIdentity::MakeKey(UserId), UserId);
+			if (PlayerData)
+			{
+				const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
+				PlayerData->EnsureRuntimeDataLoaded(Journal.TargetUserId,
+					[WeakThis, UserId](const bool bLoaded)
+					{
+						if (UInventorySubsystem* Subsystem = WeakThis.Get(); Subsystem && bLoaded)
+						{
+							Subsystem->DeferredRecoveryItemPayers.Remove(
+								RobotPlayerIdentity::MakeKey(UserId));
+							Subsystem->RecoverRecoveryItemTransactions(UserId);
+						}
+					});
+			}
+			continue;
+		}
+		if (PlayerData->HasAppliedRecoveryItemTransaction(Journal.TargetUserId, Journal.TransactionId))
+		{
+			CompleteRecoveryItemTransaction(UserId, Journal.TransactionId);
+			continue;
+		}
+		const FString TransactionId = Journal.TransactionId;
+		RollbackRecoveryItemTransaction(UserId, TransactionId, Journal.OriginalItems,
+			[TransactionId](const bool bRolledBack)
+			{
+				if (!bRolledBack)
+				{
+					UE_LOG(LogTemp, Error, TEXT("恢复道具事务退款失败。TransactionId=%s"), *TransactionId);
+				}
+			});
+	}
+}
+
+void UInventorySubsystem::RetryPendingRecoveryItemTransactions()
+{
+	const TMap<FString, FUniqueNetIdRepl> Payers = DeferredRecoveryItemPayers;
+	DeferredRecoveryItemPayers.Reset();
+	for (const TPair<FString, FUniqueNetIdRepl>& Pair : Payers)
+	{
+		RecoverRecoveryItemTransactions(Pair.Value);
+	}
+}
+
 bool UInventorySubsystem::ApplyInventorySlotDelta(const FUniqueNetIdRepl& UserId,
 	const TArray<FItemData>& Delta)
 {
@@ -573,12 +776,24 @@ void UInventorySubsystem::ApplyInventoryTransaction(const FUniqueNetIdRepl& User
 		}
 		return;
 	}
+	FItemData RequestedChange = ItemChange;
+	RequestedChange.Slot = TargetSlot;
+	const FString Signature = MakeItemSignature(TargetSlot, RequestedChange, bRequireExactState);
+	const FString PendingKey = MakePendingTransactionKey(UserId, TransactionId);
+	if (JoinPendingTransaction(PendingKey, Signature, Callback))
+	{
+		return;
+	}
 	if (SaveGame->HasAppliedStorageTransfer(TransactionId))
 	{
-		if (Callback)
+		FString ExistingSignature;
+		if (SaveGame->GetAppliedTransactionSignature(TransactionId, ExistingSignature)
+			&& ExistingSignature != Signature)
 		{
-			Callback(true);
+			if (Callback) Callback(false);
+			return;
 		}
+		if (Callback) Callback(true);
 		return;
 	}
 
@@ -625,10 +840,11 @@ void UInventorySubsystem::ApplyInventoryTransaction(const FUniqueNetIdRepl& User
 	Inventory->Server_GetItems(UpdatedItems);
 	const TArray<FItemData> AppliedDelta = UItemSaveGame::ComputeSlotDelta(OriginalItems, UpdatedItems);
 	SaveGame->SetItemDatas(UpdatedItems);
-	SaveGame->AddAppliedStorageTransfer(TransactionId, AppliedDelta);
+	SaveGame->AddAppliedStorageTransfer(TransactionId, AppliedDelta, Signature);
+	BeginPendingTransaction(PendingKey, Signature, Callback);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, TransactionId, AppliedDelta, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, AppliedDelta, PendingKey](const bool bSaved)
 		{
 			if (!bSaved)
 			{
@@ -643,9 +859,9 @@ void UInventorySubsystem::ApplyInventoryTransaction(const FUniqueNetIdRepl& User
 					}
 				}
 			}
-			if (Callback)
+			if (UInventorySubsystem* Subsystem = WeakThis.Get())
 			{
-				Callback(bSaved);
+				Subsystem->CompletePendingTransaction(PendingKey, bSaved);
 			}
 		});
 }
@@ -679,7 +895,45 @@ void UInventorySubsystem::RollbackInventoryTransaction(const FUniqueNetIdRepl& U
 		}
 		return;
 	}
+	TArray<FItemData> AppliedDelta;
+	FString Signature;
+	SaveGame->GetAppliedTransactionSignature(TransactionId, Signature);
+	if (SaveGame->GetAppliedTransactionDelta(TransactionId, AppliedDelta))
+	{
+		if (!UndoInventoryTransactionDelta(UserId, TransactionId, AppliedDelta))
+		{
+			if (Callback) Callback(false);
+			return;
+		}
+		const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
+		Server_SaveSaveGame(UserId, SaveGame,
+			[WeakThis, UserId, TransactionId, AppliedDelta, Signature, Callback](const bool bSaved)
+			{
+				if (!bSaved)
+				{
+					if (UInventorySubsystem* Subsystem = WeakThis.Get())
+					{
+						if (Subsystem->ApplyInventorySlotDelta(UserId, AppliedDelta))
+						{
+							if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
+							{
+								CurrentSave->AddAppliedStorageTransfer(TransactionId, AppliedDelta, Signature);
+							}
+						}
+						else
+						{
+							UE_LOG(LogTemp, Error,
+								TEXT("背包单项回滚未落盘且补偿失败，等待恢复。TransactionId=%s"),
+								*TransactionId);
+						}
+					}
+				}
+				if (Callback) Callback(bSaved);
+			});
+		return;
+	}
 
+	// 兼容没有精确增量的旧存档。
 	ARobotPlayerState* PlayerState = FindPlayerState(UserId);
 	UInventoryComponent* Inventory = PlayerState ? PlayerState->GetComponentByClass<UInventoryComponent>() : nullptr;
 	TArray<FItemData> OriginalItems;
@@ -703,7 +957,7 @@ void UInventorySubsystem::RollbackInventoryTransaction(const FUniqueNetIdRepl& U
 	SaveGame->RemoveAppliedStorageTransfer(TransactionId);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, TransactionId, RollbackDelta, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, RollbackDelta, Signature, Callback](const bool bSaved)
 		{
 			if (!bSaved)
 			{
@@ -726,7 +980,7 @@ void UInventorySubsystem::RollbackInventoryTransaction(const FUniqueNetIdRepl& U
 					{
 						if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
 						{
-							CurrentSave->AddAppliedStorageTransfer(TransactionId, UndoDelta);
+							CurrentSave->AddAppliedStorageTransfer(TransactionId, UndoDelta, Signature);
 						}
 					}
 					else
@@ -757,10 +1011,12 @@ void UInventorySubsystem::FinalizeInventoryTransaction(const FUniqueNetIdRepl& U
 		return;
 	}
 	TArray<FItemData> FinalizedDelta;
+	FString FinalizedSignature;
 	SaveGame->GetAppliedTransactionDelta(TransactionId, FinalizedDelta);
+	SaveGame->GetAppliedTransactionSignature(TransactionId, FinalizedSignature);
 	SaveGame->RemoveAppliedStorageTransfer(TransactionId);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
-	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, FinalizedDelta, Callback](const bool bSaved)
+	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, TransactionId, FinalizedDelta, FinalizedSignature, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -768,7 +1024,7 @@ void UInventorySubsystem::FinalizeInventoryTransaction(const FUniqueNetIdRepl& U
 			{
 				if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
 				{
-					CurrentSave->AddAppliedStorageTransfer(TransactionId, FinalizedDelta);
+					CurrentSave->AddAppliedStorageTransfer(TransactionId, FinalizedDelta, FinalizedSignature);
 				}
 			}
 		}
@@ -808,12 +1064,23 @@ void UInventorySubsystem::ApplyInventoryExchangeTransaction(const FUniqueNetIdRe
 		}
 		return;
 	}
+	const FString Signature = FString::Printf(TEXT("X:%s:%lld>%s:%lld:%d"), *CostItemId, CostCount,
+		*RewardItemId, RewardCount, RewardValue);
+	const FString PendingKey = MakePendingTransactionKey(UserId, TransactionId);
+	if (JoinPendingTransaction(PendingKey, Signature, Callback))
+	{
+		return;
+	}
 	if (SaveGame->HasAppliedStorageTransfer(TransactionId))
 	{
-		if (Callback)
+		FString ExistingSignature;
+		if (SaveGame->GetAppliedTransactionSignature(TransactionId, ExistingSignature)
+			&& ExistingSignature != Signature)
 		{
-			Callback(true);
+			if (Callback) Callback(false);
+			return;
 		}
+		if (Callback) Callback(true);
 		return;
 	}
 
@@ -842,10 +1109,11 @@ void UInventorySubsystem::ApplyInventoryExchangeTransaction(const FUniqueNetIdRe
 	Inventory->Server_GetItems(UpdatedItems);
 	const TArray<FItemData> AppliedDelta = UItemSaveGame::ComputeSlotDelta(OriginalItems, UpdatedItems);
 	SaveGame->SetItemDatas(UpdatedItems);
-	SaveGame->AddAppliedStorageTransfer(TransactionId, AppliedDelta);
+	SaveGame->AddAppliedStorageTransfer(TransactionId, AppliedDelta, Signature);
+	BeginPendingTransaction(PendingKey, Signature, Callback);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, TransactionId, AppliedDelta, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, AppliedDelta, PendingKey](const bool bSaved)
 		{
 			if (!bSaved)
 			{
@@ -860,9 +1128,9 @@ void UInventorySubsystem::ApplyInventoryExchangeTransaction(const FUniqueNetIdRe
 					}
 				}
 			}
-			if (Callback)
+			if (UInventorySubsystem* Subsystem = WeakThis.Get())
 			{
-				Callback(bSaved);
+				Subsystem->CompletePendingTransaction(PendingKey, bSaved);
 			}
 		});
 }
@@ -879,12 +1147,22 @@ void UInventorySubsystem::ApplyInventoryBatchTransaction(const FUniqueNetIdRepl&
 		}
 		return;
 	}
+	const FString Signature = TEXT("B:") + MakeBatchSignature(Changes);
+	const FString PendingKey = MakePendingTransactionKey(UserId, TransactionId);
+	if (JoinPendingTransaction(PendingKey, Signature, Callback))
+	{
+		return;
+	}
 	if (SaveGame->HasAppliedStorageTransfer(TransactionId))
 	{
-		if (Callback)
+		FString ExistingSignature;
+		if (SaveGame->GetAppliedTransactionSignature(TransactionId, ExistingSignature)
+			&& ExistingSignature != Signature)
 		{
-			Callback(true);
+			if (Callback) Callback(false);
+			return;
 		}
+		if (Callback) Callback(true);
 		return;
 	}
 	ARobotPlayerState* PlayerState = FindPlayerState(UserId);
@@ -916,10 +1194,11 @@ void UInventorySubsystem::ApplyInventoryBatchTransaction(const FUniqueNetIdRepl&
 	Inventory->Server_GetItems(UpdatedItems);
 	const TArray<FItemData> AppliedDelta = UItemSaveGame::ComputeSlotDelta(OriginalItems, UpdatedItems);
 	SaveGame->SetItemDatas(UpdatedItems);
-	SaveGame->AddAppliedStorageTransfer(TransactionId, AppliedDelta);
+	SaveGame->AddAppliedStorageTransfer(TransactionId, AppliedDelta, Signature);
+	BeginPendingTransaction(PendingKey, Signature, Callback);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, TransactionId, AppliedDelta, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, AppliedDelta, PendingKey](const bool bSaved)
 		{
 			if (!bSaved)
 			{
@@ -934,9 +1213,9 @@ void UInventorySubsystem::ApplyInventoryBatchTransaction(const FUniqueNetIdRepl&
 					}
 				}
 			}
-			if (Callback)
+			if (UInventorySubsystem* Subsystem = WeakThis.Get())
 			{
-				Callback(bSaved);
+				Subsystem->CompletePendingTransaction(PendingKey, bSaved);
 			}
 		});
 }
@@ -959,6 +1238,8 @@ void UInventorySubsystem::RollbackInventoryBatchTransaction(const FUniqueNetIdRe
 	}
 	// 优先用存档中持久化的本事务增量做精确撤销：跨重启恢复与并发事务都不会被旧快照覆盖。
 	TArray<FItemData> AppliedDelta;
+	FString AppliedSignature;
+	SaveGame->GetAppliedTransactionSignature(TransactionId, AppliedSignature);
 	if (SaveGame->GetAppliedTransactionDelta(TransactionId, AppliedDelta))
 	{
 		if (!UndoInventoryTransactionDelta(UserId, TransactionId, AppliedDelta))
@@ -971,7 +1252,7 @@ void UInventorySubsystem::RollbackInventoryBatchTransaction(const FUniqueNetIdRe
 		}
 		const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 		Server_SaveSaveGame(UserId, SaveGame,
-			[WeakThis, UserId, TransactionId, AppliedDelta, Callback](const bool bSaved)
+			[WeakThis, UserId, TransactionId, AppliedDelta, AppliedSignature, Callback](const bool bSaved)
 			{
 				if (!bSaved)
 				{
@@ -981,7 +1262,7 @@ void UInventorySubsystem::RollbackInventoryBatchTransaction(const FUniqueNetIdRe
 						{
 							if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
 							{
-								CurrentSave->AddAppliedStorageTransfer(TransactionId, AppliedDelta);
+								CurrentSave->AddAppliedStorageTransfer(TransactionId, AppliedDelta, AppliedSignature);
 							}
 						}
 						else
@@ -1019,7 +1300,7 @@ void UInventorySubsystem::RollbackInventoryBatchTransaction(const FUniqueNetIdRe
 	SaveGame->RemoveAppliedStorageTransfer(TransactionId);
 	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, TransactionId, RestoreDelta, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, RestoreDelta, AppliedSignature, Callback](const bool bSaved)
 	{
 		if (!bSaved)
 		{
@@ -1030,7 +1311,7 @@ void UInventorySubsystem::RollbackInventoryBatchTransaction(const FUniqueNetIdRe
 				{
 					if (UItemSaveGame* CurrentSave = Subsystem->GetSaveGame<UItemSaveGame>(UserId))
 					{
-						CurrentSave->AddAppliedStorageTransfer(TransactionId, RestoreDelta);
+						CurrentSave->AddAppliedStorageTransfer(TransactionId, RestoreDelta, AppliedSignature);
 					}
 				}
 				else
@@ -1133,6 +1414,7 @@ void UInventorySubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 		if (bWasSuccessful && Cast<UItemSaveGame>(InSaveGame))
 		{
 			Init(UserId);
+			RecoverRecoveryItemTransactions(UserId);
 		}
 		else
 		{

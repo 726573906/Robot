@@ -43,9 +43,25 @@ private:
 	void SaveWorld(const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	void ApplyPlanterState(const FString& Id, const FPlantingBuildingState& State);
 	void ApplyHybridState(const FString& Id, const FSeedHybridBuildingState& State);
+	void ApplyTransactionWorldState(const FPlantingTransactionJournal& Journal, bool bCommitted);
+	void BeginTransaction(const FUniqueNetIdRepl& UserId, FPlantingTransactionJournal Journal,
+		EPlantingOperationResult SuccessResult, const FString& ResultItemId, int64 ResultCount,
+		const FPlantingOperationCallback& Callback);
+	void ProcessTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
+		EPlantingOperationResult SuccessResult, const FString& ResultItemId, int64 ResultCount,
+		const FPlantingOperationCallback& Callback);
+	void FinishTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
+		EPlantingOperationResult SuccessResult, const FString& ResultItemId, int64 ResultCount,
+		const FPlantingOperationCallback& Callback);
+	void RollbackPreparedTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
+		const FPlantingOperationCallback& Callback);
+	void RecoverPlayerTransactions(const FUniqueNetIdRepl& UserId);
+	void ScheduleTransactionRetry(const FUniqueNetIdRepl& UserId, const FString& TransactionId);
+	bool HasPendingBuildingTransaction(const FString& BuildingUniqueId) const;
 	void BindServer(FSubsystemCollectionBase& Collection);
 	UFUNCTION() void OnServerStartGame(const FUniqueNetIdRepl& UserId);
 	UFUNCTION() void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
+	UFUNCTION() void OnServerPlayerReady(const FUniqueNetIdRepl& UserId, bool bLoadSucceeded);
 	TMap<FString,TWeakObjectPtr<UPlantingBuildingComponent>> Planters;
 	TMap<FString,TWeakObjectPtr<USeedHybridBuildingComponent>> Hybridizers;
 	/** 防止多人在背包/世界异步存档窗口内重复操作同一建筑。 */

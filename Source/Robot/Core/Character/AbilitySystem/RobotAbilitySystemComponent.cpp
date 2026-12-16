@@ -576,6 +576,10 @@ bool URobotAbilitySystemComponent::Server_RequestTeammateRevive(APlayerState* Re
 	}
 	const float OriginalNearDeathSeconds = GetNearDeathRemainingSeconds();
 	const FUniqueNetIdRepl ReviverUserId = RobotReviver->GetUniqueId();
+	const ARobotPlayerState* TargetPlayerState = Cast<ARobotPlayerState>(GetOwner());
+	const FUniqueNetIdRepl TargetUserId = TargetPlayerState
+		? TargetPlayerState->GetUniqueId() : FUniqueNetIdRepl();
+	if (!TargetUserId.IsValid()) return false;
 	const FString ReviveItemTransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens);
 	FItemData ReviveItemChange;
 	ReviveItemChange.Slot = INDEX_NONE;
@@ -589,8 +593,25 @@ bool URobotAbilitySystemComponent::Server_RequestTeammateRevive(APlayerState* Re
 	const TWeakObjectPtr<URobotAbilitySystemComponent> WeakThis(this);
 	const TWeakObjectPtr<URobotAbilitySystemComponent> WeakReviverASC(ReviverASC);
 	const TWeakObjectPtr<UInventorySubsystem> WeakInventorySubsystem(InventorySubsystem);
-	InventorySubsystem->ApplyInventoryBatchTransaction(ReviverUserId, ReviveItemTransactionId,
-		ReviveItemChanges,
+	InventorySubsystem->BeginRecoveryItemTransaction(ReviverUserId, ReviveItemTransactionId,
+		TargetUserId, OriginalItems,
+		[WeakThis, WeakReviverASC, WeakInventorySubsystem, ReviverUserId,
+			ReviveItemTransactionId, ReviveItemChanges, OriginalItems, OriginalTargetAttributes,
+			OriginalNearDeathSeconds, RecoveryEnergy](const bool bPrepared)
+	{
+		URobotAbilitySystemComponent* PreparingASC = WeakThis.Get();
+		UInventorySubsystem* PreparedInventory = WeakInventorySubsystem.Get();
+		if (!bPrepared || !PreparingASC || !PreparedInventory)
+		{
+			if (PreparingASC) PreparingASC->bTeammateRevivePending = false;
+			if (URobotAbilitySystemComponent* ReviverAbility = WeakReviverASC.Get())
+			{
+				ReviverAbility->bEnergyRecoveryPending = false;
+			}
+			return;
+		}
+		PreparedInventory->ApplyInventoryBatchTransaction(ReviverUserId, ReviveItemTransactionId,
+			ReviveItemChanges,
 		[WeakThis, WeakReviverASC, WeakInventorySubsystem, ReviverUserId, ReviveItemTransactionId,
 			OriginalItems, OriginalTargetAttributes, OriginalNearDeathSeconds, RecoveryEnergy](const bool bSaved)
 	{
@@ -624,9 +645,9 @@ bool URobotAbilitySystemComponent::Server_RequestTeammateRevive(APlayerState* Re
 		if (!bRevived)
 		{
 			ClearPendingFlags();
-			if (bSaved && WeakInventorySubsystem.IsValid())
+			if (WeakInventorySubsystem.IsValid())
 			{
-				WeakInventorySubsystem->RollbackInventoryBatchTransaction(ReviverUserId,
+				WeakInventorySubsystem->RollbackRecoveryItemTransaction(ReviverUserId,
 					ReviveItemTransactionId, OriginalItems, FRobotWriteSaveCallback());
 			}
 			return;
@@ -647,20 +668,29 @@ bool URobotAbilitySystemComponent::Server_RequestTeammateRevive(APlayerState* Re
 			ClearPendingFlags();
 			if (WeakInventorySubsystem.IsValid())
 			{
-				WeakInventorySubsystem->RollbackInventoryBatchTransaction(ReviverUserId,
+				WeakInventorySubsystem->RollbackRecoveryItemTransaction(ReviverUserId,
 					ReviveItemTransactionId, OriginalItems, FRobotWriteSaveCallback());
 			}
 			return;
 		}
-		const FUniqueNetIdRepl TargetUserId = TargetState->GetUniqueId();
-		PlayerData->Server_SaveRuntimeData(TargetUserId,
+		const FUniqueNetIdRepl CommittedTargetUserId = TargetState->GetUniqueId();
+		PlayerData->Server_SaveRuntimeDataWithRecoveryReceipt(CommittedTargetUserId, ReviveItemTransactionId,
 			[WeakThis, WeakReviverASC, WeakInventorySubsystem, ReviverUserId, ReviveItemTransactionId,
-				OriginalItems, OriginalTargetAttributes, OriginalNearDeathSeconds, TargetUserId]
+				OriginalItems, OriginalTargetAttributes, OriginalNearDeathSeconds, CommittedTargetUserId]
 			(const bool bRuntimeSaved)
 		{
 			URobotAbilitySystemComponent* CurrentASC = WeakThis.Get();
 			if (!bRuntimeSaved && CurrentASC && CurrentASC->DeathState == ERobotDeathState::Alive)
 			{
+				if (CurrentASC->GetWorld() && CurrentASC->GetWorld()->GetGameInstance())
+				{
+					if (UPlayerDataSubsystem* CurrentPlayerData = CurrentASC->GetWorld()->GetGameInstance()
+						->GetSubsystem<UPlayerDataSubsystem>())
+					{
+						CurrentPlayerData->RemoveRecoveryItemTransactionReceipt(CommittedTargetUserId,
+							ReviveItemTransactionId);
+					}
+				}
 				CurrentASC->DeathState = ERobotDeathState::DBNO;
 				CurrentASC->DeathReason = RobotAttributeSystemTags::DeathReason_EnergyDepleted;
 				CurrentASC->Server_InitializeAttributes(OriginalTargetAttributes);
@@ -671,7 +701,7 @@ bool URobotAbilitySystemComponent::Server_RequestTeammateRevive(APlayerState* Re
 				{
 					if (UPlayerDataSubsystem* CurrentPlayerData = CurrentASC->GetWorld()->GetGameInstance()->GetSubsystem<UPlayerDataSubsystem>())
 					{
-						CurrentPlayerData->Server_SaveRuntimeData(TargetUserId);
+						CurrentPlayerData->Server_SaveRuntimeData(CommittedTargetUserId);
 					}
 				}
 			}
@@ -687,14 +717,15 @@ bool URobotAbilitySystemComponent::Server_RequestTeammateRevive(APlayerState* Re
 			if (!WeakInventorySubsystem.IsValid()) return;
 			if (bRuntimeSaved)
 			{
-				WeakInventorySubsystem->FinalizeInventoryTransaction(ReviverUserId, ReviveItemTransactionId);
+				WeakInventorySubsystem->CompleteRecoveryItemTransaction(ReviverUserId, ReviveItemTransactionId);
 			}
 			else
 			{
-				WeakInventorySubsystem->RollbackInventoryBatchTransaction(ReviverUserId,
+				WeakInventorySubsystem->RollbackRecoveryItemTransaction(ReviverUserId,
 					ReviveItemTransactionId, OriginalItems, FRobotWriteSaveCallback());
 			}
 		});
+	});
 	});
 	return true;
 }
@@ -2492,7 +2523,18 @@ bool URobotAbilitySystemComponent::Server_UseEnergyRecoveryItem(const FString& I
 	bEnergyRecoveryPending = true;
 	const TWeakObjectPtr<URobotAbilitySystemComponent> WeakThis(this);
 	const TWeakObjectPtr<UInventorySubsystem> WeakInventorySubsystem(InventorySubsystem);
-	InventorySubsystem->ApplyInventoryBatchTransaction(UserId, RecoveryTransactionId, RecoveryItemChanges,
+	InventorySubsystem->BeginRecoveryItemTransaction(UserId, RecoveryTransactionId, UserId, OriginalItems,
+		[WeakThis, WeakInventorySubsystem, UserId, RecoveryTransactionId, RecoveryItemChanges, OriginalItems,
+			CurrentEnergy, NewEnergy](const bool bPrepared)
+	{
+		URobotAbilitySystemComponent* PreparingASC = WeakThis.Get();
+		UInventorySubsystem* PreparedInventory = WeakInventorySubsystem.Get();
+		if (!bPrepared || !PreparingASC || !PreparedInventory)
+		{
+			if (PreparingASC) PreparingASC->bEnergyRecoveryPending = false;
+			return;
+		}
+		PreparedInventory->ApplyInventoryBatchTransaction(UserId, RecoveryTransactionId, RecoveryItemChanges,
 		[WeakThis, WeakInventorySubsystem, UserId, RecoveryTransactionId, OriginalItems,
 			CurrentEnergy, NewEnergy](const bool bSaved)
 	{
@@ -2501,9 +2543,9 @@ bool URobotAbilitySystemComponent::Server_UseEnergyRecoveryItem(const FString& I
 			&& ASC->DeathState != ERobotDeathState::Immortal))
 		{
 			if (ASC) ASC->bEnergyRecoveryPending = false;
-			if (bSaved && WeakInventorySubsystem.IsValid())
+			if (WeakInventorySubsystem.IsValid())
 			{
-				WeakInventorySubsystem->RollbackInventoryBatchTransaction(UserId,
+				WeakInventorySubsystem->RollbackRecoveryItemTransaction(UserId,
 					RecoveryTransactionId, OriginalItems, FRobotWriteSaveCallback());
 			}
 			return;
@@ -2517,13 +2559,13 @@ bool URobotAbilitySystemComponent::Server_UseEnergyRecoveryItem(const FString& I
 			ASC->bEnergyRecoveryPending = false;
 			if (WeakInventorySubsystem.IsValid())
 			{
-				WeakInventorySubsystem->RollbackInventoryBatchTransaction(UserId,
+				WeakInventorySubsystem->RollbackRecoveryItemTransaction(UserId,
 					RecoveryTransactionId, OriginalItems, FRobotWriteSaveCallback());
 			}
 			return;
 		}
 		const float AppliedRecovery = FMath::Max(0.0f, NewEnergy - CurrentEnergy);
-		PlayerData->Server_SaveRuntimeData(State->GetUniqueId(),
+		PlayerData->Server_SaveRuntimeDataWithRecoveryReceipt(State->GetUniqueId(), RecoveryTransactionId,
 			[WeakThis, WeakInventorySubsystem, UserId, RecoveryTransactionId, OriginalItems,
 				AppliedRecovery](const bool bRuntimeSaved)
 		{
@@ -2532,6 +2574,15 @@ bool URobotAbilitySystemComponent::Server_UseEnergyRecoveryItem(const FString& I
 				CurrentASC->bEnergyRecoveryPending = false;
 				if (!bRuntimeSaved)
 				{
+					if (CurrentASC->GetWorld() && CurrentASC->GetWorld()->GetGameInstance())
+					{
+						if (UPlayerDataSubsystem* CurrentPlayerData = CurrentASC->GetWorld()->GetGameInstance()
+							->GetSubsystem<UPlayerDataSubsystem>())
+						{
+							CurrentPlayerData->RemoveRecoveryItemTransactionReceipt(UserId,
+								RecoveryTransactionId);
+						}
+					}
 					const float CurrentValue = CurrentASC->GetPlayerBaseAttributeValue(RobotAttributeTags::XAttrKey_Base_EnergyCapacity);
 					CurrentASC->Server_SetPlayerBaseAttribute(RobotAttributeTags::XAttrKey_Base_EnergyCapacity,
 						FMath::Max(0.0f, CurrentValue - AppliedRecovery));
@@ -2540,14 +2591,15 @@ bool URobotAbilitySystemComponent::Server_UseEnergyRecoveryItem(const FString& I
 			if (!WeakInventorySubsystem.IsValid()) return;
 			if (bRuntimeSaved)
 			{
-				WeakInventorySubsystem->FinalizeInventoryTransaction(UserId, RecoveryTransactionId);
+				WeakInventorySubsystem->CompleteRecoveryItemTransaction(UserId, RecoveryTransactionId);
 			}
 			else
 			{
-				WeakInventorySubsystem->RollbackInventoryBatchTransaction(UserId,
+				WeakInventorySubsystem->RollbackRecoveryItemTransaction(UserId,
 					RecoveryTransactionId, OriginalItems, FRobotWriteSaveCallback());
 			}
 		});
+	});
 	});
 	return true;
 }

@@ -1323,6 +1323,16 @@ void ARobotPlayerController::HandleTreasureChestRewardReadStep(const int32 Reque
 		StopTreasureChestRewardRead(RequestId, ERobotTreasureChestRewardReadState::Failed, true, true);
 		return;
 	}
+	ARobotPlayerState* Picker = Session->Picker.Get();
+	APawn* PickerPawn = Picker ? Picker->GetPawn() : nullptr;
+	const bool bStillInRange = PickerPawn && (Session->bGarbagePileRewardRead
+		? Session->GarbagePileStorage->Server_IsWithinAccessRange(PickerPawn)
+		: Session->TreasureChest->Server_IsWithinAccessRange(PickerPawn));
+	if (!CanPerformGameplayActions() || !Picker->CanPerformGameplayActions() || !bStillInRange)
+	{
+		StopTreasureChestRewardRead(RequestId, ERobotTreasureChestRewardReadState::Cancelled, true, true);
+		return;
+	}
 
 	if (Session->CurrentIndex == INDEX_NONE)
 	{

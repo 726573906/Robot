@@ -48,9 +48,12 @@ private:
 	bool BuildRandomItems(const FContainerTemplateConfig& Template, TArray<FItemData>& OutItems) const;
 	bool ResolveContainerConfig(const FString& ContainerId, FDungeonContainerConfig& OutConfig) const;
 	bool ResolveTemplate(const FString& TemplateId, FContainerTemplateConfig& OutConfig) const;
+	void ApplyPendingContainerRefresh(const FString& ContainerId);
+	void CompletePendingContainerRefresh(const FString& ContainerId, bool bChestSaved);
 
 	TMap<FString, TWeakObjectPtr<UDungeonContainerComponent>> RegisteredContainers;
 	TMap<FString, FUniqueNetIdRepl> PendingLoadPlayers;
+	TSet<FString> ActiveContainerRefreshes;
 	bool bWorldLoadInProgress = false;
 	bool bWorldSaveReady = false;
 	bool bWorldDirty = false;

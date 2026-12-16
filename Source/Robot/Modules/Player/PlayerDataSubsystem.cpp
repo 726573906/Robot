@@ -56,6 +56,73 @@ void UPlayerDataSubsystem::Server_QueueRuntimeDataSave(const FUniqueNetIdRepl& U
 	ServerSaveGame(UserId);
 }
 
+void UPlayerDataSubsystem::Server_SaveRuntimeDataWithRecoveryReceipt(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const FRobotWriteSaveCallback& Callback)
+{
+	UPlayerDynamicDataSaveGame* SaveGame = UserId.IsValid() && !TransactionId.IsEmpty()
+		? GetSaveGame<UPlayerDynamicDataSaveGame>(UserId) : nullptr;
+	FPlayerRuntimeSaveData RuntimeData;
+	if (!SaveGame || !Server_CaptureRuntimeData(FindPlayerState(UserId), RuntimeData))
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	RuntimeData.AppliedRecoveryItemTransactionIds =
+		SaveGame->GetRuntimeData().AppliedRecoveryItemTransactionIds;
+	RuntimeData.AppliedRecoveryItemTransactionIds.AddUnique(TransactionId);
+	while (RuntimeData.AppliedRecoveryItemTransactionIds.Num() > 256)
+	{
+		RuntimeData.AppliedRecoveryItemTransactionIds.RemoveAt(0);
+	}
+	SaveGame->SetRuntimeData(RuntimeData);
+	Server_SaveSaveGame(UserId, SaveGame, Callback);
+}
+
+bool UPlayerDataSubsystem::HasAppliedRecoveryItemTransaction(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId) const
+{
+	const UPlayerDynamicDataSaveGame* SaveGame = UserId.IsValid() && !TransactionId.IsEmpty()
+		? const_cast<UPlayerDataSubsystem*>(this)->GetSaveGame<UPlayerDynamicDataSaveGame>(UserId) : nullptr;
+	return SaveGame && SaveGame->GetRuntimeData().AppliedRecoveryItemTransactionIds.Contains(TransactionId);
+}
+
+void UPlayerDataSubsystem::RemoveRecoveryItemTransactionReceipt(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId)
+{
+	UPlayerDynamicDataSaveGame* SaveGame = UserId.IsValid()
+		? GetSaveGame<UPlayerDynamicDataSaveGame>(UserId) : nullptr;
+	if (!SaveGame) return;
+	FPlayerRuntimeSaveData RuntimeData = SaveGame->GetRuntimeData();
+	RuntimeData.AppliedRecoveryItemTransactionIds.Remove(TransactionId);
+	SaveGame->SetRuntimeData(RuntimeData);
+}
+
+bool UPlayerDataSubsystem::IsRuntimeDataLoaded(const FUniqueNetIdRepl& UserId) const
+{
+	return UserId.IsValid() && const_cast<UPlayerDataSubsystem*>(this)
+		->GetSaveGame<UPlayerDynamicDataSaveGame>(UserId) != nullptr;
+}
+
+void UPlayerDataSubsystem::EnsureRuntimeDataLoaded(const FUniqueNetIdRepl& UserId,
+	const FRobotWriteSaveCallback& Callback)
+{
+	if (!UserId.IsValid())
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	if (IsRuntimeDataLoaded(UserId))
+	{
+		if (Callback) Callback(true);
+		return;
+	}
+	Server_LoadSaveGame(UserId,
+		[Callback](const bool bSucceeded, const bool, UBaseSaveGame* SaveGame)
+		{
+			if (Callback) Callback(bSucceeded && Cast<UPlayerDynamicDataSaveGame>(SaveGame) != nullptr);
+		});
+}
+
 void UPlayerDataSubsystem::Server_OnPlayerCharacterActivated(const FUniqueNetIdRepl& UserId)
 {
 	if (UserId.IsValid())
@@ -238,6 +305,8 @@ bool UPlayerDataSubsystem::Server_CaptureRuntimeData_Implementation(ARobotPlayer
 		// 建筑维修回执属于跨存档事务元数据，普通运行态采集不得把它覆盖掉。
 		OutData.AppliedBuildingRepairTransactionIds =
 			ExistingSave->GetRuntimeData().AppliedBuildingRepairTransactionIds;
+		OutData.AppliedRecoveryItemTransactionIds =
+			ExistingSave->GetRuntimeData().AppliedRecoveryItemTransactionIds;
 	}
 	if (APawn* Pawn = PlayerState->GetPawn())
 	{
@@ -293,8 +362,19 @@ bool UPlayerDataSubsystem::Server_ApplyRuntimeData_Implementation(ARobotPlayerSt
 	{
 		if (APawn* Pawn = PlayerState->GetPawn())
 		{
-			// 明确允许跨世界恢复；安全位置校验由后续地图/反作弊层补充。
-			Pawn->SetActorTransform(Data.Transform, false, nullptr, ETeleportType::TeleportPhysics);
+			FVector SafeLocation = Data.Transform.GetLocation();
+			const FRotator SafeRotation = Data.Transform.Rotator();
+			if (GetWorld()->FindTeleportSpot(Pawn, SafeLocation, SafeRotation))
+			{
+				Pawn->SetActorLocationAndRotation(SafeLocation, SafeRotation, false, nullptr,
+					ETeleportType::TeleportPhysics);
+			}
+			else
+			{
+				// 保留 GameMode 已生成的安全出生位置；无效旧坐标不能阻止属性和死亡状态恢复。
+				UE_LOG(LogTemp, Warning, TEXT("玩家存档位置没有可用落点，保留当前出生位置。UserId=%s"),
+					*UserId.ToString());
+			}
 			bApplied = true;
 		}
 		else
@@ -446,5 +526,9 @@ void UPlayerDataSubsystem::OnServerPlayerReady(const FUniqueNetIdRepl& UserId, c
 	if (bLoadSucceeded)
 	{
 		Init(UserId);
+		if (UInventorySubsystem* Inventory = GetGameInstance()->GetSubsystem<UInventorySubsystem>())
+		{
+			Inventory->RetryPendingRecoveryItemTransactions();
+		}
 	}
 }

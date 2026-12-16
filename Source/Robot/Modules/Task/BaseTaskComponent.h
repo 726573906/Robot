@@ -52,6 +52,27 @@ struct FTaskItemConsumptionJournal
 	TArray<FItemData> OriginalItems;
 };
 
+/** 世界共享净化进度与提交玩家背包之间的可恢复事务。 */
+USTRUCT()
+struct FPurificationTransactionJournal
+{
+	GENERATED_BODY()
+	UPROPERTY()
+	FString TransactionId;
+	UPROPERTY()
+	FUniqueNetIdRepl UserId;
+	UPROPERTY()
+	FName PurificationId = NAME_None;
+	UPROPERTY()
+	FString TaskId;
+	UPROPERTY()
+	TArray<FItemData> ItemChanges;
+	UPROPERTY()
+	TArray<FItemData> OriginalItems;
+	UPROPERTY()
+	bool bInventoryCommitted = false;
+};
+
 UCLASS()
 class ROBOT_API UTaskSaveGame : public UBaseSaveGame
 {
@@ -66,6 +87,8 @@ public:
 	TMap<FString, FTaskProgress> WorldTaskProgress;
 	UPROPERTY()
 	TMap<FString, FTaskItemConsumptionJournal> PendingItemConsumptions;
+	UPROPERTY()
+	TMap<FName, FPurificationTransactionJournal> PendingPurifications;
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FTaskStateChanged, const FString&, TaskId, ETaskState, State);
@@ -223,6 +246,11 @@ private:
 	void EnsureWorldTasksLoaded();
 	void ApplyWorldTaskProgressToPlayers(const FString& TaskId, const FTaskProgress& Progress);
 	void RecoverPendingItemConsumptions(const FUniqueNetIdRepl& UserId);
+	void RecoverPendingPurifications(const FUniqueNetIdRepl& UserId);
+	void ContinuePurification(const FUniqueNetIdRepl& UserId, FName PurificationId,
+		const FRobotWriteSaveCallback& Callback);
+	void FinishPurification(const FUniqueNetIdRepl& UserId, FName PurificationId,
+		const FRobotWriteSaveCallback& Callback);
 	void ContinueItemConsumption(const FUniqueNetIdRepl& UserId, const FString& TransactionId);
 	void FinishItemConsumption(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
 		bool bCommitted);

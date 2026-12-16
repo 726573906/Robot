@@ -59,6 +59,41 @@ struct ROBOT_API FSeedHybridBuildingState
 	UPROPERTY(BlueprintReadOnly) int64 ReadyUnixSeconds = 0;
 };
 
+UENUM()
+enum class EPlantingTransactionTarget : uint8
+{
+	Planter,
+	Hybridizer
+};
+
+UENUM()
+enum class EPlantingTransactionPhase : uint8
+{
+	Prepared,
+	InventoryCommitted
+};
+
+/** 跨世界存档与玩家背包存档的持久化事务日志。 */
+USTRUCT()
+struct ROBOT_API FPlantingTransactionJournal
+{
+	GENERATED_BODY()
+
+	UPROPERTY() FString TransactionId;
+	UPROPERTY() FString UserKey;
+	UPROPERTY() FString BuildingUniqueId;
+	UPROPERTY() EPlantingTransactionTarget Target = EPlantingTransactionTarget::Planter;
+	UPROPERTY() bool bPreviousStateExists = false;
+	UPROPERTY() bool bCommittedStateExists = false;
+	UPROPERTY() FPlantingBuildingState PreviousPlanterState;
+	UPROPERTY() FPlantingBuildingState CommittedPlanterState;
+	UPROPERTY() FSeedHybridBuildingState PreviousHybridState;
+	UPROPERTY() FSeedHybridBuildingState CommittedHybridState;
+	UPROPERTY() int32 InventorySlot = INDEX_NONE;
+	UPROPERTY() FItemData InventoryChange;
+	UPROPERTY() EPlantingTransactionPhase Phase = EPlantingTransactionPhase::Prepared;
+};
+
 /** 网络状态不携带 FItemData.AttributeValues Map，避免 UE 复制系统拒绝 Map。 */
 USTRUCT(BlueprintType)
 struct ROBOT_API FPlantingReplicatedView

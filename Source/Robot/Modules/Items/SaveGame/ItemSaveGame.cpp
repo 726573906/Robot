@@ -74,6 +74,22 @@ bool UItemSaveGame::ValidateSaveData() const
 			}
 		}
 	}
+	for (const TPair<FString, FString>& Pair : AppliedTransactionSignatures)
+	{
+		if (Pair.Key.IsEmpty() || Pair.Value.IsEmpty() || !AppliedStorageTransfers.Contains(Pair.Key))
+		{
+			return false;
+		}
+	}
+	for (const TPair<FString, FRecoveryItemTransactionJournal>& Pair : PendingRecoveryItemTransactions)
+	{
+		const FRecoveryItemTransactionJournal& Journal = Pair.Value;
+		if (Pair.Key.IsEmpty() || Journal.TransactionId != Pair.Key || !Journal.TargetUserId.IsValid()
+			|| !RobotSaveDataValidation::AreItemEntriesValid(Journal.OriginalItems))
+		{
+			return false;
+		}
+	}
 	return true;
 }
 
