@@ -47,14 +47,7 @@ ERobotChatSendResult UWorldChatSubsystem::Server_AddMessage(APlayerController* S
 	}
 
 	const double Now = FPlatformTime::Seconds();
-	for (auto It = LastSendTimes.CreateIterator(); It; ++It)
-	{
-		if (!It.Key().IsValid())
-		{
-			It.RemoveCurrent();
-		}
-	}
-	const TWeakObjectPtr<APlayerController> SenderKey(Sender);
+	const FString SenderKey = RobotState->GetPlayerAccountId();
 	if (const double* LastSendTime = LastSendTimes.Find(SenderKey))
 	{
 		const double Elapsed = Now - *LastSendTime;

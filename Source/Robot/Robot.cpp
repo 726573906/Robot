@@ -370,4 +370,62 @@ bool FRobotChestSaveValidationTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRobotInventorySlotDeltaTest,
+	"Robot.Cpp.Inventory.SlotDelta",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRobotInventorySlotDeltaTest::RunTest(const FString& Parameters)
+{
+	FItemData Before;
+	Before.Slot = 3;
+	Before.ItemId = TEXT("Automation.OldItem");
+	Before.Count = 4;
+
+	FItemData After = Before;
+	After.Count = 6;
+	TArray<FItemData> Delta = UItemSaveGame::ComputeSlotDelta({Before}, {After});
+	TestEqual(TEXT("Count-only change produces one delta"), Delta.Num(), 1);
+	if (Delta.Num() == 1)
+	{
+		TestEqual(TEXT("Delta keeps the item id"), Delta[0].ItemId, After.ItemId);
+		TestEqual(TEXT("Delta is the applied amount"), Delta[0].Count, int64(2));
+	}
+
+	After = Before;
+	After.ItemId = TEXT("Automation.NewItem");
+	Delta = UItemSaveGame::ComputeSlotDelta({Before}, {After});
+	TestEqual(TEXT("Item replacement produces two deltas"), Delta.Num(), 2);
+	if (Delta.Num() == 2)
+	{
+		TestTrue(TEXT("Old item is removed first"),
+			Delta[0].Count < 0 && Delta[0].ItemId == Before.ItemId);
+		TestTrue(TEXT("New item is added second"),
+			Delta[1].Count > 0 && Delta[1].ItemId == After.ItemId);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRobotInventoryReceiptValidationTest,
+	"Robot.Cpp.Inventory.ReceiptValidation",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRobotInventoryReceiptValidationTest::RunTest(const FString& Parameters)
+{
+	UItemSaveGame* Save = NewObject<UItemSaveGame>();
+	const FString First = TEXT("11111111-1111-1111-1111-111111111111");
+	const FString Second = TEXT("22222222-2222-2222-2222-222222222222");
+	Save->AddAppliedStorageTransfer(First);
+	TestTrue(TEXT("Receipt with empty delta is valid"), Save->ValidateSaveData());
+	Save->AddAppliedStorageTransfer(Second);
+	TestTrue(TEXT("Earlier receipt is superseded by a newer transaction"),
+		Save->HasNewerAppliedTransaction(First));
+
+	FItemData InvalidChange;
+	InvalidChange.Slot = 0;
+	InvalidChange.Count = 1;
+	Save->AddAppliedStorageTransfer(TEXT("33333333-3333-3333-3333-333333333333"), {InvalidChange});
+	TestFalse(TEXT("Delta entry without item id is rejected"), Save->ValidateSaveData());
+	return true;
+}
+
 #endif

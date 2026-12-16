@@ -674,35 +674,44 @@ bool URobotAbilitySystemComponent::Server_RequestTeammateRevive(APlayerState* Re
 			return;
 		}
 		const FUniqueNetIdRepl CommittedTargetUserId = TargetState->GetUniqueId();
+		// 弱引用 PlayerData：即使目标 ASC 在运行态保存回调前失效，仍能清理目标侧回执。
+		const TWeakObjectPtr<UPlayerDataSubsystem> WeakPlayerData(PlayerData);
 		PlayerData->Server_SaveRuntimeDataWithRecoveryReceipt(CommittedTargetUserId, ReviveItemTransactionId,
-			[WeakThis, WeakReviverASC, WeakInventorySubsystem, ReviverUserId, ReviveItemTransactionId,
-				OriginalItems, OriginalTargetAttributes, OriginalNearDeathSeconds, CommittedTargetUserId]
+			[WeakThis, WeakReviverASC, WeakInventorySubsystem, WeakPlayerData, ReviverUserId,
+				ReviveItemTransactionId, OriginalItems, OriginalTargetAttributes, OriginalNearDeathSeconds,
+				CommittedTargetUserId]
 			(const bool bRuntimeSaved)
 		{
 			URobotAbilitySystemComponent* CurrentASC = WeakThis.Get();
-			if (!bRuntimeSaved && CurrentASC && CurrentASC->DeathState == ERobotDeathState::Alive)
+			const bool bRuntimeFailed = !bRuntimeSaved;
+			UPlayerDataSubsystem* CurrentPlayerData = WeakPlayerData.Get();
+			if (!CurrentPlayerData && CurrentASC && CurrentASC->GetWorld() && CurrentASC->GetWorld()->GetGameInstance())
 			{
-				if (CurrentASC->GetWorld() && CurrentASC->GetWorld()->GetGameInstance())
-				{
-					if (UPlayerDataSubsystem* CurrentPlayerData = CurrentASC->GetWorld()->GetGameInstance()
-						->GetSubsystem<UPlayerDataSubsystem>())
-					{
-						CurrentPlayerData->RemoveRecoveryItemTransactionReceipt(CommittedTargetUserId,
-							ReviveItemTransactionId);
-					}
-				}
+				CurrentPlayerData = CurrentASC->GetWorld()->GetGameInstance()->GetSubsystem<UPlayerDataSubsystem>();
+			}
+			// 运行态保存失败时，无论目标当前 DeathState 是否仍为 Alive，都必须清理目标侧回执，
+			// 避免下次登录把未落盘的复活收益误判为已消费，也避免回执永久残留。
+			if (bRuntimeFailed && CurrentPlayerData)
+			{
+				CurrentPlayerData->RemoveRecoveryItemTransactionReceipt(CommittedTargetUserId,
+					ReviveItemTransactionId);
+			}
+
+			// 只有在目标仍存活、运行态又未落盘时，才会真正撤销复活收益并退还付款方道具。
+			// 目标已再次死亡（或 ASC 弱指针失效无从撤销）都视为“收益已消费”，付款方完成扣费。
+			const bool bUndoRevive = bRuntimeFailed && CurrentASC
+				&& CurrentASC->DeathState == ERobotDeathState::Alive;
+			if (bUndoRevive)
+			{
 				CurrentASC->DeathState = ERobotDeathState::DBNO;
 				CurrentASC->DeathReason = RobotAttributeSystemTags::DeathReason_EnergyDepleted;
 				CurrentASC->Server_InitializeAttributes(OriginalTargetAttributes);
 				CurrentASC->Server_AddDamageImmunitySource(DeathStateDamageImmunitySource);
 				CurrentASC->Server_RestoreNearDeathCountdown(FMath::Max(0.1f, OriginalNearDeathSeconds));
 				CurrentASC->RefreshAvatarDeathPresentation();
-				if (CurrentASC->GetWorld() && CurrentASC->GetWorld()->GetGameInstance())
+				if (CurrentPlayerData)
 				{
-					if (UPlayerDataSubsystem* CurrentPlayerData = CurrentASC->GetWorld()->GetGameInstance()->GetSubsystem<UPlayerDataSubsystem>())
-					{
-						CurrentPlayerData->Server_SaveRuntimeData(CommittedTargetUserId);
-					}
+					CurrentPlayerData->Server_SaveRuntimeData(CommittedTargetUserId);
 				}
 			}
 			if (CurrentASC)
@@ -714,13 +723,19 @@ bool URobotAbilitySystemComponent::Server_RequestTeammateRevive(APlayerState* Re
 			{
 				CurrentReviverASC->bEnergyRecoveryPending = false;
 			}
-			if (!WeakInventorySubsystem.IsValid()) return;
-			if (bRuntimeSaved)
+			if (!WeakInventorySubsystem.IsValid())
 			{
+				// 背包服务已失效：付款事务仍留在存档日志中，由登录恢复链按目标侧回执收敛。
+				return;
+			}
+			if (!bRuntimeFailed || !bUndoRevive)
+			{
+				// 运行态保存成功，或失败但复活收益已被消费：付款方完成扣费。
 				WeakInventorySubsystem->CompleteRecoveryItemTransaction(ReviverUserId, ReviveItemTransactionId);
 			}
 			else
 			{
+				// 运行态保存失败且复活收益已回退：退还付款方道具。
 				WeakInventorySubsystem->RollbackRecoveryItemTransaction(ReviverUserId,
 					ReviveItemTransactionId, OriginalItems, FRobotWriteSaveCallback());
 			}

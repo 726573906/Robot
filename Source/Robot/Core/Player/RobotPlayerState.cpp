@@ -485,6 +485,7 @@ bool ARobotPlayerState::Server_TryLockMiniGame()
 		return false;
 	}
 	ARobotPlayerController* Controller = GetRobotPlayerController();
+	// 小游戏在 Controller 上独立持锁，可与副本流送锁并存，互不释放对方状态。
 	if (!Controller || !Controller->Server_LockHeroForMiniGame())
 	{
 		return false;
@@ -495,7 +496,7 @@ bool ARobotPlayerState::Server_TryLockMiniGame()
 
 void ARobotPlayerState::Server_UnlockMiniGame()
 {
-	if (!HasAuthority())
+	if (!HasAuthority() || !bMiniGameLocked)
 	{
 		return;
 	}

@@ -56,7 +56,8 @@ private:
 	void RollbackPreparedTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
 		const FPlantingOperationCallback& Callback);
 	void RecoverPlayerTransactions(const FUniqueNetIdRepl& UserId);
-	void ScheduleTransactionRetry(const FUniqueNetIdRepl& UserId, const FString& TransactionId);
+	void ScheduleTransactionRetry(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
+		const FPlantingOperationCallback& Callback = FPlantingOperationCallback());
 	bool HasPendingBuildingTransaction(const FString& BuildingUniqueId) const;
 	void BindServer(FSubsystemCollectionBase& Collection);
 	UFUNCTION() void OnServerStartGame(const FUniqueNetIdRepl& UserId);
@@ -66,6 +67,8 @@ private:
 	TMap<FString,TWeakObjectPtr<USeedHybridBuildingComponent>> Hybridizers;
 	/** 防止多人在背包/世界异步存档窗口内重复操作同一建筑。 */
 	TSet<FString> ActiveBuildingOperations;
+	/** 单笔种植事务累计重试次数，用于存档持续失败时收敛并释放建筑锁。 */
+	TMap<FString,int32> TransactionRetryCounts;
 	TArray<TWeakObjectPtr<UPlantingBuildingComponent>> PendingPlanters;
 	TArray<TWeakObjectPtr<USeedHybridBuildingComponent>> PendingHybridizers;
 	TMap<FString,FUniqueNetIdRepl> PendingPlayers;

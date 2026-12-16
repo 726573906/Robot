@@ -28,5 +28,19 @@ bool UCurrencySaveGame::ValidateSaveData() const
 			return false;
 		}
 	}
+	for (const TPair<FString, int64>& Pair : AppliedStockInvestments)
+	{
+		if (Pair.Key.IsEmpty() || Pair.Value <= 0 || Pair.Value == MIN_int64)
+		{
+			return false;
+		}
+	}
+	for (const TPair<FString, FStockSettlementReceipt>& Pair : AppliedStockSettlements)
+	{
+		if (Pair.Key.IsEmpty() || Pair.Value.Payout < 0 || Pair.Value.EscrowConsumed < 0)
+		{
+			return false;
+		}
+	}
 	return true;
 }

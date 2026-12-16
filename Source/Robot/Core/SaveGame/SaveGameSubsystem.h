@@ -32,6 +32,7 @@ struct ROBOT_API FRobotSaveId
 
 using FRobotLoadSaveCallback = TFunction<void(bool bWasSuccessful, UBaseSaveGame* InSaveGame)>;
 using FRobotLoadSaveDetailedCallback = TFunction<void(bool bWasSuccessful, bool bSaveNotFound, UBaseSaveGame* InSaveGame)>;
+/** 写回调：true 表示数据已落本地存档；云端是否同步完成请用 HasPendingCloudUpload 查询。 */
 using FRobotWriteSaveCallback = TFunction<void(bool bWasSuccessful)>;
 using FRobotLocalWriteCallback = TFunction<void(bool bWasSuccessful, bool bRevisionConflict)>;
 
@@ -103,6 +104,8 @@ public:
 	 * 运维/上层确认旧请求已停止后调用，避免旧回调覆盖新写入。
 	 */
 	bool Server_ReleaseTimedOutCloudWrite(const FUniqueNetIdRepl& UserId, const FString& SlotName);
+	/** 该槽位是否仍有未上传/超时隔离的云端写入（本地回调成功并不代表已上云）。 */
+	bool HasPendingCloudUpload(const FUniqueNetIdRepl& UserId, const FString& SlotName = FString()) const;
 	FUniqueNetIdRepl Client_GetPlatformUserId(const ULocalPlayer* LocalPlayer = nullptr) const;
 	FRobotSaveId ResolveSaveId(const FUniqueNetIdRepl& UserId, const FString& SlotName = FString()) const;
 	FString GetResolvedSavePath(const FUniqueNetIdRepl& UserId, const FString& SlotName = FString()) const;
@@ -142,6 +145,7 @@ private:
 	void StartCloudWrite(const FString& Key);
 	void FinishCloudWrite(const FString& Key, bool bCloudSucceeded);
 	void HandleCloudWriteTimeout(const FString& Key);
+	void ScheduleTimedOutCloudWriteRelease(const FString& Key);
 	void CacheOfflineCloudWrite(const FUniqueNetIdRepl& UserId, const FString& SlotName, const TArray<uint8>& Data);
 	void FlushOfflineCloudWrites();
 	bool LoadPersistedOfflineCloudWrite(const FUniqueNetIdRepl& UserId, const FString& SlotName,
@@ -179,6 +183,7 @@ private:
 	FTimerHandle OfflineCloudRetryTimer;
 	TMap<FString, FTimerHandle> CloudReadTimeoutTimers;
 	TMap<FString, FTimerHandle> CloudWriteTimeoutTimers;
+	TMap<FString, FTimerHandle> CloudTimeoutReleaseTimers;
 
 	UPROPERTY()
 	TMap<FString, TObjectPtr<UBaseSaveGame>> AllSaveGames;

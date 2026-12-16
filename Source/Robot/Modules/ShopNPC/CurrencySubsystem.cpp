@@ -30,6 +30,7 @@ void UCurrencySubsystem::Deinitialize()
 {
 	PendingTransactionDeltas.Reset();
 	PendingTransactionCallbacks.Reset();
+	ActiveBankExchangeUsers.Reset();
 	Super::Deinitialize();
 }
 
@@ -37,6 +38,22 @@ FString UCurrencySubsystem::MakePendingTransactionKey(const FUniqueNetIdRepl& Us
 	const FString& TransactionId) const
 {
 	return RobotPlayerIdentity::MakeKey(UserId) + TEXT("|") + TransactionId;
+}
+
+bool UCurrencySubsystem::TryBeginBankExchange(const FUniqueNetIdRepl& UserId)
+{
+	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
+	if (UserKey.IsEmpty() || ActiveBankExchangeUsers.Contains(UserKey))
+	{
+		return false;
+	}
+	ActiveBankExchangeUsers.Add(UserKey);
+	return true;
+}
+
+void UCurrencySubsystem::ReleaseBankExchangeLock(const FUniqueNetIdRepl& UserId)
+{
+	ActiveBankExchangeUsers.Remove(RobotPlayerIdentity::MakeKey(UserId));
 }
 
 FString UCurrencySubsystem::GetSlotName() const
@@ -393,15 +410,30 @@ void UCurrencySubsystem::ExecuteBankExchange(const FUniqueNetIdRepl& UserId, con
 		if (Callback) Callback(false);
 		return;
 	}
+	// 同一玩家在飞兑换只允许一笔，防止双击生成两笔日志、重复派彩。
+	if (!TryBeginBankExchange(UserId))
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	// 所有终止路径都会触发该回调，统一在这里释放锁，避免任何分支遗漏导致锁泄漏。
+	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+	const FRobotWriteSaveCallback GuardedCallback = [WeakThis, UserId, Callback](const bool bSucceeded)
+	{
+		if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+		{
+			Subsystem->ReleaseBankExchangeLock(UserId);
+		}
+		if (Callback) Callback(bSucceeded);
+	};
 	const FString TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
 	FBankExchangeJournal& Journal = SaveGame->PendingBankExchanges.Add(TransactionId);
 	Journal.TransactionId = TransactionId;
 	Journal.bDeposit = bDeposit;
 	Journal.Count = Count;
 	Journal.MoneyItemValue = Inventory->GetTotalValue(UItemID::GetMoney());
-	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, TransactionId, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, GuardedCallback](const bool bSaved)
 		{
 			if (UCurrencySubsystem* Subsystem = WeakThis.Get())
 			{
@@ -411,10 +443,10 @@ void UCurrencySubsystem::ExecuteBankExchange(const FUniqueNetIdRepl& UserId, con
 					{
 						Current->PendingBankExchanges.Remove(TransactionId);
 					}
-					if (Callback) Callback(false);
+					if (GuardedCallback) GuardedCallback(false);
 					return;
 				}
-				Subsystem->ContinueBankExchange(UserId, TransactionId, Callback);
+				Subsystem->ContinueBankExchange(UserId, TransactionId, GuardedCallback);
 			}
 		});
 }
@@ -603,67 +635,121 @@ int64 UCurrencySubsystem::GetStockEscrow(const FUniqueNetIdRepl& UserId)
 	return SaveGame ? FMath::Max<int64>(0, SaveGame->StockEscrow) : 0;
 }
 
-void UCurrencySubsystem::ApplyStockInvestment(const FUniqueNetIdRepl& UserId, const int64 Stake,
-	const FRobotWriteSaveCallback& Callback)
+void UCurrencySubsystem::ApplyStockInvestment(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const int64 Stake, const FRobotWriteSaveCallback& Callback)
 {
 	UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
-	if (!SaveGame || Stake <= 0 || SaveGame->Currency < Stake
-		|| SaveGame->StockEscrow > MAX_int64 - Stake)
+	if (!SaveGame || TransactionId.IsEmpty() || Stake <= 0)
 	{
 		if (Callback) Callback(false);
 		return;
 	}
+	// 幂等：同一事务号已应用过则直接回报成功，参数不一致才判失败。
+	if (const int64* AppliedStake = SaveGame->AppliedStockInvestments.Find(TransactionId))
+	{
+		if (Callback) Callback(*AppliedStake == Stake);
+		return;
+	}
+	if (SaveGame->Currency < Stake || SaveGame->StockEscrow > MAX_int64 - Stake)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	SaveGame->AppliedStockInvestments.Add(TransactionId, Stake);
 	SaveGame->Currency -= Stake;
 	SaveGame->StockEscrow += Stake;
 	InitializePlayerCurrency(FindPlayerState(UserId));
 	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
-	Server_SaveSaveGame(UserId, SaveGame, [WeakThis, UserId, Stake, Callback](const bool bSaved)
-	{
-		if (!bSaved)
-		{
-			if (UCurrencySubsystem* Subsystem = WeakThis.Get())
-			{
-				if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId);
-					Current && Current->StockEscrow >= Stake && Current->Currency <= MAX_int64 - Stake)
-				{
-					Current->StockEscrow -= Stake;
-					Current->Currency += Stake;
-					Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
-				}
-			}
-		}
-		if (Callback) Callback(bSaved);
-	});
-}
-
-void UCurrencySubsystem::SettleStockInvestment(const FUniqueNetIdRepl& UserId, const int64 Payout,
-	const FRobotWriteSaveCallback& Callback)
-{
-	UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
-	if (!SaveGame || Payout < 0 || SaveGame->StockEscrow <= 0
-		|| SaveGame->Currency > MAX_int64 - Payout)
-	{
-		if (Callback) Callback(false);
-		return;
-	}
-	const int64 PreviousEscrow = SaveGame->StockEscrow;
-	SaveGame->StockEscrow = 0;
-	SaveGame->Currency += Payout;
-	InitializePlayerCurrency(FindPlayerState(UserId));
-	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
 	Server_SaveSaveGame(UserId, SaveGame,
-		[WeakThis, UserId, PreviousEscrow, Payout, Callback](const bool bSaved)
+		[WeakThis, UserId, TransactionId, Stake, Callback](const bool bSaved)
 		{
 			if (!bSaved)
 			{
 				if (UCurrencySubsystem* Subsystem = WeakThis.Get())
 				{
-					if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId);
-						Current && Current->StockEscrow == 0 && Current->Currency >= Payout)
+					if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId))
 					{
-						Current->Currency -= Payout;
-						Current->StockEscrow = PreviousEscrow;
-						Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+						// 按回执精确撤销本笔：期间若有新投资，托管只会更多、货币只会更少，
+						// 因此用 >= / 上限判断而非等值判断，保证资金守恒且不抹掉其他投资。
+						const int64* AppliedStake = Current->AppliedStockInvestments.Find(TransactionId);
+						if (AppliedStake && *AppliedStake == Stake
+							&& Current->StockEscrow >= Stake && Current->Currency <= MAX_int64 - Stake)
+						{
+							Current->AppliedStockInvestments.Remove(TransactionId);
+							Current->StockEscrow -= Stake;
+							Current->Currency += Stake;
+							Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+						}
+						else
+						{
+							UE_LOG(LogTemp, Error,
+								TEXT("股票投资回滚无法安全撤销，保留回执等待恢复。TransactionId=%s"),
+								*TransactionId);
+						}
+					}
+				}
+			}
+			if (Callback) Callback(bSaved);
+		});
+}
+
+void UCurrencySubsystem::SettleStockInvestment(const FUniqueNetIdRepl& UserId,
+	const FString& TransactionId, const int64 Payout, const FRobotWriteSaveCallback& Callback)
+{
+	UCurrencySaveGame* SaveGame = GetSaveGame<UCurrencySaveGame>(UserId);
+	if (!SaveGame || TransactionId.IsEmpty() || Payout < 0)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	// 幂等：同一事务号已结算过则直接回报成功，派彩金额不一致才判失败。
+	if (const FStockSettlementReceipt* Applied = SaveGame->AppliedStockSettlements.Find(TransactionId))
+	{
+		if (Callback) Callback(Applied->Payout == Payout);
+		return;
+	}
+	if (SaveGame->StockEscrow <= 0 || SaveGame->Currency > MAX_int64 - Payout)
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	const int64 PreviousEscrow = SaveGame->StockEscrow;
+	FStockSettlementReceipt Receipt;
+	Receipt.Payout = Payout;
+	Receipt.EscrowConsumed = PreviousEscrow;
+	SaveGame->AppliedStockSettlements.Add(TransactionId, Receipt);
+	SaveGame->StockEscrow = 0;
+	SaveGame->Currency += Payout;
+	InitializePlayerCurrency(FindPlayerState(UserId));
+	const TWeakObjectPtr<UCurrencySubsystem> WeakThis(this);
+	Server_SaveSaveGame(UserId, SaveGame,
+		[WeakThis, UserId, TransactionId, Payout, PreviousEscrow, Callback](const bool bSaved)
+		{
+			if (!bSaved)
+			{
+				if (UCurrencySubsystem* Subsystem = WeakThis.Get())
+				{
+					if (UCurrencySaveGame* Current = Subsystem->GetSaveGame<UCurrencySaveGame>(UserId))
+					{
+						// 用回执精确撤销：期间发生新投资时托管已非 0，必须按增量加回原托管，
+						// 而不是写死为 0，否则会吞掉新投资本金并造成资金不守恒。
+						const FStockSettlementReceipt* AppliedReceipt =
+							Current->AppliedStockSettlements.Find(TransactionId);
+						if (AppliedReceipt && AppliedReceipt->Payout == Payout
+							&& Current->Currency >= Payout
+							&& Current->StockEscrow <= MAX_int64 - PreviousEscrow)
+						{
+							Current->AppliedStockSettlements.Remove(TransactionId);
+							Current->Currency -= Payout;
+							Current->StockEscrow += PreviousEscrow;
+							Subsystem->InitializePlayerCurrency(Subsystem->FindPlayerState(UserId));
+						}
+						else
+						{
+							UE_LOG(LogTemp, Error,
+								TEXT("股票结算回滚无法安全撤销，保留回执等待恢复。TransactionId=%s"),
+								*TransactionId);
+						}
 					}
 				}
 			}
@@ -721,9 +807,17 @@ void UCurrencySubsystem::BindServer(FSubsystemCollectionBase& Collection)
 
 void UCurrencySubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
-	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, UBaseSaveGame* SaveGame)
+	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 	{
-		if (!bSucceeded || !Cast<UCurrencySaveGame>(SaveGame)) InitSaveGame(UserId);
+		if (!bSucceeded)
+		{
+			// 区分首次运行与损坏文件：损坏文件先隔离再建空存档，避免空档覆盖原文件。
+			EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
+		}
+		else if (!Cast<UCurrencySaveGame>(SaveGame) && !GetSaveGame<UCurrencySaveGame>(UserId))
+		{
+			InitSaveGame(UserId);
+		}
 		if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
 			Server->CompletePlayerLoad(UserId, CurrencySaveParticipant,

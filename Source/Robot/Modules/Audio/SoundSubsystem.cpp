@@ -284,7 +284,7 @@ void USoundSubsystem::SaveAudioConfig()
 	{
 		RobotGameUserSettings->SetVolumeByType(static_cast<int32>(Pair.Key), Pair.Value);
 	}
-	RobotGameUserSettings->ApplyHardwareBenchmarkResults();
+	RobotGameUserSettings->SaveSettings();
 }
 
 void USoundSubsystem::AddVolumeDown(ERobotAudioType AudioType, FGameplayTag Reason)

@@ -721,11 +721,16 @@ void UDialogueSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 void UDialogueSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 {
 	ActiveSessions.Remove(RobotPlayerIdentity::MakeKey(UserId));
-	ServerSaveGame(UserId, [this, UserId](const bool bSucceeded)
+	const TWeakObjectPtr<UDialogueSubsystem> WeakThis(this);
+	ServerSaveGame(UserId, [WeakThis, UserId](const bool bSucceeded)
 	{
-		if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+		if (UDialogueSubsystem* Subsystem = WeakThis.Get())
 		{
-			Server->CompletePlayerSave(UserId, DialogueSaveParticipant, bSucceeded);
+			if (UServerSubsystem* Server = Subsystem->GetGameInstance()
+				? Subsystem->GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+			{
+				Server->CompletePlayerSave(UserId, DialogueSaveParticipant, bSucceeded);
+			}
 		}
 	});
 }

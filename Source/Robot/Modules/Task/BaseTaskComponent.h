@@ -68,8 +68,6 @@ struct FPurificationTransactionJournal
 	UPROPERTY()
 	TArray<FItemData> ItemChanges;
 	UPROPERTY()
-	TArray<FItemData> OriginalItems;
-	UPROPERTY()
 	bool bInventoryCommitted = false;
 };
 
@@ -249,6 +247,9 @@ private:
 	void RecoverPendingPurifications(const FUniqueNetIdRepl& UserId);
 	void ContinuePurification(const FUniqueNetIdRepl& UserId, FName PurificationId,
 		const FRobotWriteSaveCallback& Callback);
+	/** 净化阶段写盘失败后按次数重试，耗尽时释放锁并保留日志等待登录恢复。 */
+	void SchedulePurificationRetry(const FUniqueNetIdRepl& UserId, FName PurificationId,
+		const FRobotWriteSaveCallback& Callback);
 	void FinishPurification(const FUniqueNetIdRepl& UserId, FName PurificationId,
 		const FRobotWriteSaveCallback& Callback);
 	void ContinueItemConsumption(const FUniqueNetIdRepl& UserId, const FString& TransactionId);
@@ -261,6 +262,8 @@ private:
 	bool bWorldTasksReady = false;
 	bool bWorldTasksLoading = false;
 	TSet<FName> PendingPurificationIds;
+	/** 净化事务阶段写盘的累计重试次数，避免失败后当前会话永久卡住。 */
+	TMap<FName,int32> PurificationRetryCounts;
 };
 
 #define TASK_INIT_PARSER(ClassName, FTaskCfg)\

@@ -148,6 +148,9 @@ class ROBOT_API ARobotPlayerController : public AModularPlayerController
 
 	void Server_LockHero();
 	void Server_UnlockHero();
+	/** 副本流送与小游戏分别持有共享角色锁，最后一个持有者释放时才恢复输入、移动和受伤状态。 */
+	bool Server_AcquireHeroLock(bool bForMiniGame);
+	void Server_ReleaseHeroLock(bool bForMiniGame);
 	void TryCompletePendingMapLoad();
 	void AbortPendingMapStreaming(FName ErrorCode, const FText& ErrorMessage);
 	void ResetPendingMapStreaming();
@@ -155,8 +158,14 @@ class ROBOT_API ARobotPlayerController : public AModularPlayerController
 	FTransform LastTransform = FTransform::Identity;
 	UPROPERTY(Transient)
 	FName CurrentMapId;
+	/** 副本流送锁标记；小游戏通过独立引用计数持锁，互不释放对方状态。 */
 	UPROPERTY(Transient)
 	bool bHeroLockedForStreaming = false;
+	UPROPERTY(Transient)
+	int32 MiniGameHeroLockCount = 0;
+	/** 共享角色锁的持有者数量，仅在归零时恢复角色状态。 */
+	UPROPERTY(Transient)
+	int32 ActiveHeroLockCount = 0;
 	UPROPERTY(Transient)
 	TWeakObjectPtr<AActor> StreamingLockedPawn;
 	UPROPERTY(Transient)

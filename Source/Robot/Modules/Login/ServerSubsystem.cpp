@@ -337,12 +337,14 @@ void UServerSubsystem::HandleLifecycleTimeout(const FString& UserKey)
 		{
 			PendingNames.Add(Participant.ToString());
 		}
-		Record->State = ERobotPlayerLifecycleState::SaveTimedOut;
-		Record->bSaveSucceeded = false;
+		// 超时后保留记录会永久拒绝该账号登录，且没有任何 C++ 兜底解锁路径。
+		// 直接结束此次离线流程并释放登录锁；迟到的参与者回调因记录不存在会被忽略。
 		UE_LOG(LogTemp, Error,
-			TEXT("玩家存档保存超时，保留登录锁以隔离迟到写入。UserId=%s Pending=%s"),
+			TEXT("玩家存档保存超时，已解除登录锁并结束离线流程。UserId=%s Pending=%s"),
 			*UserKey, *FString::Join(PendingNames, TEXT(",")));
 		OnServerSaveTimedOut.Broadcast(UserId);
+		PlayerLifecycles.Remove(UserKey);
+		OnServerPlayerOffline.Broadcast(UserId, false);
 	}
 }
 

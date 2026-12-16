@@ -22,6 +22,7 @@ public:
 
 private:
 	TArray<FRobotChatMessage> Messages;
-	TMap<TWeakObjectPtr<APlayerController>, double> LastSendTimes;
+	/** 以稳定玩家身份为键，避免重新登录后换 Controller 实例绕过限流。 */
+	TMap<FString, double> LastSendTimes;
 	int64 NextSequence = 1;
 };

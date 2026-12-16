@@ -84,10 +84,26 @@ void USaveGameSubsystem::Deinitialize()
 		{
 			World->GetTimerManager().ClearTimer(Pair.Value);
 		}
+		for (TPair<FString, FTimerHandle>& Pair : CloudTimeoutReleaseTimers)
+		{
+			World->GetTimerManager().ClearTimer(Pair.Value);
+		}
 	}
 	DebouncedSaveTimers.Empty();
 	CloudReadTimeoutTimers.Empty();
 	CloudWriteTimeoutTimers.Empty();
+	CloudTimeoutReleaseTimers.Empty();
+	// 关闭时本地写入可能仍在线程池中；必须通知业务，避免事务状态停留在中间态。
+	for (TPair<FString, FRobotPendingLocalWrites>& Pair : PendingLocalWrites)
+	{
+		for (FRobotLocalWriteRequest& Request : Pair.Value.Requests)
+		{
+			if (Request.Completion)
+			{
+				Request.Completion(false, false);
+			}
+		}
+	}
 	PendingLocalWrites.Empty();
 	OfflineCloudWrites.Empty();
 	TimedOutCloudWriteKeys.Empty();
@@ -164,7 +180,13 @@ void USaveGameSubsystem::Server_LoadSaveGame(const FUniqueNetIdRepl& UserId, FRo
 		return;
 	}
 	const FString Key = SaveId.ToCacheKey();
-	if (UBaseSaveGame* CachedSave = AllSaveGames.FindRef(Key))
+	if (RevisionConflictedSaveKeys.Remove(Key) > 0)
+	{
+		// 版本冲突后缓存中的对象正是被拒绝写入的来源，必须真实重新读取磁盘/云。
+		AllSaveGames.Remove(Key);
+		UE_LOG(LogTemp, Warning, TEXT("重新加载版本冲突存档：%s"), *SaveId.ToDebugString());
+	}
+	else if (UBaseSaveGame* CachedSave = AllSaveGames.FindRef(Key))
 	{
 		if (Callback)
 		{
@@ -566,15 +588,15 @@ bool USaveGameSubsystem::EnsureSaveGameAfterLoad(const FUniqueNetIdRepl& UserId,
 	{
 		return true;
 	}
-	if (bSaveNotFound)
+	// 统一策略：文件存在但损坏时先隔离保留原文件，再建立空存档让流程继续，避免卡死。
+	if (!bSaveNotFound)
 	{
-		InitSaveGame(UserId);
-		return GetSaveGame<UBaseSaveGame>(UserId) != nullptr;
+		QuarantineCorruptSave(UserId);
+		UE_LOG(LogTemp, Error, TEXT("存档加载失败且文件存在，已隔离损坏文件并从空存档继续：%s"),
+			*ResolveSaveId(UserId).ToDebugString());
 	}
-	QuarantineCorruptSave(UserId);
-	UE_LOG(LogTemp, Error, TEXT("存档加载失败且文件存在，已隔离损坏文件并停止使用空存档覆盖：%s"),
-		*ResolveSaveId(UserId).ToDebugString());
-	return false;
+	InitSaveGame(UserId);
+	return GetSaveGame<UBaseSaveGame>(UserId) != nullptr;
 }
 
 bool USaveGameSubsystem::QuarantineCorruptSave(const FUniqueNetIdRepl& UserId, const FString& SlotName)
@@ -627,7 +649,12 @@ void USaveGameSubsystem::Server_SaveSaveGame(const FUniqueNetIdRepl& UserId, UBa
 		{
 			if (const UServerSubsystem* Server = GameInstance->GetSubsystem<UServerSubsystem>())
 			{
-				InSaveGame->PlayerAccountId = Server->GetPlayerAccountId(UserId);
+				// 角色档案绑定完成前可能拿不到账号 ID，不能用空值覆盖已绑定的存档元数据。
+				const FString BoundAccountId = Server->GetPlayerAccountId(UserId);
+				if (!BoundAccountId.IsEmpty())
+				{
+					InSaveGame->PlayerAccountId = BoundAccountId;
+				}
 			}
 		}
 	}
@@ -942,6 +969,11 @@ void USaveGameSubsystem::OnSaveGameComplete(bool bWasSuccessful, const FUniqueNe
 {
 	const FUniqueNetIdRepl UserIdRepl = UserId;
 	const FString Key = GetUserIdSlotName(FileName, UserIdRepl);
+	if (FTimerHandle* ReleaseHandle = CloudTimeoutReleaseTimers.Find(Key); ReleaseHandle && GetWorld())
+	{
+		GetWorld()->GetTimerManager().ClearTimer(*ReleaseHandle);
+		CloudTimeoutReleaseTimers.Remove(Key);
+	}
 	if (TimedOutCloudWriteKeys.Remove(Key) > 0)
 	{
 		// 这是已经超时请求的迟到回调。只解除隔离并重新上传持久化的最新版本，
@@ -1038,6 +1070,7 @@ void USaveGameSubsystem::HandleCloudWriteTimeout(const FString& Key)
 		|| (Pending->bHasQueuedWrite && Pending->bQueuedLocalBackupSucceeded);
 	PendingCloudWrites.Remove(Key);
 	TimedOutCloudWriteKeys.Add(Key);
+	ScheduleTimedOutCloudWriteRelease(Key);
 	CacheOfflineCloudWrite(UserId, SlotName, LatestData);
 	UE_LOG(LogTemp, Warning, TEXT("云存档写入回调超时，已保留最新本地上传缓存：%s"), *Key);
 	for (FRobotWriteSaveCallback& Callback : Callbacks)
@@ -1174,6 +1207,11 @@ bool USaveGameSubsystem::Server_ReleaseTimedOutCloudWrite(const FUniqueNetIdRepl
 		return false;
 	}
 	const FString Key = GetUserIdSlotName(SlotName, UserId);
+	if (FTimerHandle* ReleaseHandle = CloudTimeoutReleaseTimers.Find(Key); ReleaseHandle && GetWorld())
+	{
+		GetWorld()->GetTimerManager().ClearTimer(*ReleaseHandle);
+		CloudTimeoutReleaseTimers.Remove(Key);
+	}
 	if (TimedOutCloudWriteKeys.Remove(Key) == 0)
 	{
 		return false;
@@ -1181,6 +1219,50 @@ bool USaveGameSubsystem::Server_ReleaseTimedOutCloudWrite(const FUniqueNetIdRepl
 	UE_LOG(LogTemp, Warning, TEXT("已人工解除云存档超时隔离并安排重试：%s"), *Key);
 	FlushOfflineCloudWrites();
 	return true;
+}
+
+void USaveGameSubsystem::ScheduleTimedOutCloudWriteRelease(const FString& Key)
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+	if (FTimerHandle* Existing = CloudTimeoutReleaseTimers.Find(Key))
+	{
+		World->GetTimerManager().ClearTimer(*Existing);
+	}
+	// 平台长期不回调时自动解除隔离；此延迟远大于写入超时，避免旧回调误配到新请求。
+	const float ReleaseDelay = FMath::Max(30.0f, USaveGameSetting::Get()->CloudOperationTimeoutSeconds * 2.0f);
+	TWeakObjectPtr<USaveGameSubsystem> WeakThis(this);
+	FTimerHandle& ReleaseHandle = CloudTimeoutReleaseTimers.FindOrAdd(Key);
+	World->GetTimerManager().SetTimer(ReleaseHandle, FTimerDelegate::CreateLambda([WeakThis, Key]()
+	{
+		if (USaveGameSubsystem* Subsystem = WeakThis.Get())
+		{
+			if (FTimerHandle* Handle = Subsystem->CloudTimeoutReleaseTimers.Find(Key); Handle && Subsystem->GetWorld())
+			{
+				Subsystem->GetWorld()->GetTimerManager().ClearTimer(*Handle);
+				Subsystem->CloudTimeoutReleaseTimers.Remove(Key);
+			}
+			if (Subsystem->TimedOutCloudWriteKeys.Remove(Key) > 0)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("云存档超时隔离自动解除并安排重试：%s"), *Key);
+				Subsystem->FlushOfflineCloudWrites();
+			}
+		}
+	}), ReleaseDelay, false);
+}
+
+bool USaveGameSubsystem::HasPendingCloudUpload(const FUniqueNetIdRepl& UserId, const FString& SlotName) const
+{
+	if (!UserId.IsValid())
+	{
+		return false;
+	}
+	const FString Key = GetUserIdSlotName(SlotName.IsEmpty() ? GetSlotName() : SlotName, UserId);
+	return PendingCloudWrites.Contains(Key) || TimedOutCloudWriteKeys.Contains(Key)
+		|| OfflineCloudWrites.Contains(Key);
 }
 
 void USaveGameSubsystem::ServerSaveGame(const FUniqueNetIdRepl& UserId)
@@ -1491,6 +1573,9 @@ void USaveGameSubsystem::InitSaveGame(const FUniqueNetIdRepl& UserId)
 		UE_LOG(LogTemp, Error, TEXT("拒绝初始化无效存档 ID：%s"), *SaveId.ToDebugString());
 		return;
 	}
+	// 统一策略：任何创建空存档的路径都先隔离该槽位旧文件，避免损坏数据被静默覆盖。
+	// 首次运行时文件不存在，QuarantineCorruptSave 会直接返回 false，不改变行为。
+	QuarantineCorruptSave(UserId);
 	UBaseSaveGame* SaveGame = NewObject<UBaseSaveGame>(this, GetSaveGameClass());
 	AllSaveGames.Add(SaveId.ToCacheKey(), SaveGame);
 }

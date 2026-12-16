@@ -594,17 +594,22 @@ void UTimeSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 	// 因此多个玩家同帧退出也不会重复累计。
 	RefreshCalendarState();
 	WriteStateToSaveGame(SaveGame);
-	Server_SaveSaveGame(WorldSaveId, SaveGame, [this, UserId](const bool bSucceeded)
+	const TWeakObjectPtr<UTimeSubsystem> WeakThis(this);
+	Server_SaveSaveGame(WorldSaveId, SaveGame, [WeakThis, UserId](const bool bSucceeded)
 	{
-		if (bSucceeded)
+		if (UTimeSubsystem* Subsystem = WeakThis.Get())
 		{
-			LastAutoSavePlatformSeconds = FPlatformTime::Seconds();
-			NextAutoSaveAttemptPlatformSeconds = LastAutoSavePlatformSeconds
-				+ FMath::Max(5.0, static_cast<double>(AutoSaveIntervalSeconds));
-		}
-		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
-		{
-			ServerSubsystem->CompletePlayerSave(UserId, WorldTimeSaveParticipant, bSucceeded);
+			if (bSucceeded)
+			{
+				Subsystem->LastAutoSavePlatformSeconds = FPlatformTime::Seconds();
+				Subsystem->NextAutoSaveAttemptPlatformSeconds = Subsystem->LastAutoSavePlatformSeconds
+					+ FMath::Max(5.0, static_cast<double>(Subsystem->AutoSaveIntervalSeconds));
+			}
+			if (UServerSubsystem* ServerSubsystem = Subsystem->GetGameInstance()
+				? Subsystem->GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+			{
+				ServerSubsystem->CompletePlayerSave(UserId, WorldTimeSaveParticipant, bSucceeded);
+			}
 		}
 	});
 }

@@ -19,6 +19,7 @@ class ROBOT_API UInventorySubsystem : public USaveGameSubsystem
 
 public:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
+	virtual void Deinitialize() override;
 
 	TArray<FItemData> GetItemDatas(const FUniqueNetIdRepl& UserId);
 	void SetItemDatas(const FUniqueNetIdRepl& UserId, const TArray<FItemData>& ItemDatas);
@@ -58,6 +59,10 @@ public:
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	void RecoverRecoveryItemTransactions(const FUniqueNetIdRepl& UserId);
 	void RetryPendingRecoveryItemTransactions();
+	/** 本地定时重试在途恢复道具付款方，避免只能靠无关玩家上线事件收敛。 */
+	void ScheduleRecoveryItemRetry();
+	/** 目标运行态多次加载失败后按“收益未落盘”退款，保证事务最终收敛。 */
+	void RefundDeferredRecoveryItems(const FUniqueNetIdRepl& UserId);
 	void ApplyInventoryTransaction(const FUniqueNetIdRepl& UserId, const FString& TransactionId, int32 TargetSlot,
 		const FString& ItemId, int64 ItemDelta, int32 ItemValue, const FRobotWriteSaveCallback& Callback,
 		bool bRequireExactValue = false);
@@ -109,6 +114,8 @@ private:
 	TMap<FString, FString> PendingTransactionSignatures;
 	TMap<FString, TArray<FRobotWriteSaveCallback>> PendingTransactionCallbacks;
 	TMap<FString, FUniqueNetIdRepl> DeferredRecoveryItemPayers;
+	TMap<FString, int32> DeferredRecoveryItemRetryCounts;
+	FTimerHandle RecoveryItemRetryTimer;
 
 	void BindServer(FSubsystemCollectionBase& Collection);
 

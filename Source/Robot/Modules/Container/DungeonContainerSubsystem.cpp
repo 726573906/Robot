@@ -77,12 +77,17 @@ void UDungeonContainerSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserI
 	if (bWorldSaveReady || bWorldLoadInProgress) { if (bWorldSaveReady) CompletePendingLoads(true); return; }
 	bWorldLoadInProgress = true;
 	const FUniqueNetIdRepl WorldId;
-	Server_LoadSaveGame(WorldId, [this, WorldId](bool bSucceeded, UBaseSaveGame* Loaded)
+	Server_LoadSaveGame(WorldId, [this, WorldId](const bool bSucceeded, const bool bSaveNotFound, UBaseSaveGame* Loaded)
 	{
 		bWorldLoadInProgress = false;
-		if (!bSucceeded || !Cast<UDungeonContainerSaveGame>(Loaded))
+		if (!bSucceeded)
 		{
-			if (!GetSaveGame<UDungeonContainerSaveGame>(WorldId)) InitSaveGame(WorldId);
+			// 区分首次运行与损坏文件：损坏文件先隔离再建空存档，避免空档覆盖原文件。
+			EnsureSaveGameAfterLoad(WorldId, bSucceeded, bSaveNotFound);
+		}
+		else if (!Cast<UDungeonContainerSaveGame>(Loaded) && !GetSaveGame<UDungeonContainerSaveGame>(WorldId))
+		{
+			InitSaveGame(WorldId);
 		}
 		bWorldSaveReady = GetSaveGame<UDungeonContainerSaveGame>(WorldId) != nullptr;
 		if (bWorldSaveReady)
@@ -302,8 +307,9 @@ bool UDungeonContainerSubsystem::Server_PrepareContainer(UDungeonContainerCompon
 	if (!DungeonSave) return false;
 	if (DungeonSave->PendingContainerRefreshes.Contains(Container->GetTreasureChestId()))
 	{
+		// 刷新日志已落盘并转入异步应用，交互本身已成功受理。
 		ApplyPendingContainerRefresh(Container->GetTreasureChestId());
-		return false;
+		return true;
 	}
 	FTreasureChestData Existing;
 	const bool bHasExisting = Chests->GetChestData(Container->GetTreasureChestId(), Existing);
@@ -349,7 +355,8 @@ bool UDungeonContainerSubsystem::Server_PrepareContainer(UDungeonContainerCompon
 					}
 				}
 			});
-		return false;
+		// 已成功写入刷新日志并启动异步应用，首次交互应视为受理成功。
+		return true;
 	}
 	else if (bHasExisting)
 	{

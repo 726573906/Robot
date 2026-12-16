@@ -61,4 +61,8 @@ private:
 	bool bWorldLoadInProgress = false;
 	bool bWorldSaveReady = false;
 	bool bWorldDirty = false;
+	/** 同一世界槽位只允许一笔在飞写入；后续变更由回调结束后按脏标记补写。 */
+	bool bWorldSaveInFlight = false;
+	/** 在飞写入期间退出的玩家，等该写入结束后统一收到完成通知。 */
+	TArray<FRobotWriteSaveCallback> PendingWorldSaveCallbacks;
 };

@@ -648,7 +648,9 @@ void UMiniGameSubsystem::Server_StockInvest(UMiniGameComponent* Component, const
 	const TWeakObjectPtr<UMiniGameSubsystem> WeakThis(this);
 	const TWeakObjectPtr<UMiniGameComponent> WeakComponent(Component);
 	SetOperationPending(Component, true);
-	Currency->ApplyStockInvestment(UserId, Stake,
+	// 每笔投资生成稳定事务号并贯穿异步链，重复回调/重启恢复不会重复扣款。
+	const FString TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
+	Currency->ApplyStockInvestment(UserId, TransactionId, Stake,
 		[WeakThis, WeakComponent, Stake, OldInvested, OldEntry](const bool bSucceeded)
 	{
 		UMiniGameSubsystem* Subsystem = WeakThis.Get();
@@ -701,7 +703,9 @@ void UMiniGameSubsystem::Server_StockWithdraw(UMiniGameComponent* Component)
 	const TWeakObjectPtr<UMiniGameSubsystem> WeakThis(this);
 	const TWeakObjectPtr<UMiniGameComponent> WeakComponent(Component);
 	SetOperationPending(Component, true);
-	Currency->SettleStockInvestment(UserId, Payout,
+	// 每笔结算生成稳定事务号并贯穿异步链，重复回调/重启恢复不会重复派彩。
+	const FString TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
+	Currency->SettleStockInvestment(UserId, TransactionId, Payout,
 		[WeakThis, WeakComponent, Payout](const bool bSucceeded)
 	{
 		UMiniGameSubsystem* Subsystem = WeakThis.Get();
@@ -818,7 +822,9 @@ void UMiniGameSubsystem::SettleStock(UMiniGameComponent* Component, const bool b
 		return;
 	}
 	SetOperationPending(Component, true);
-	Currency->SettleStockInvestment(GetUserId(Component), Payout,
+	// 每笔结算生成稳定事务号并贯穿异步链，重复回调/重启恢复不会重复派彩。
+	const FString TransactionId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
+	Currency->SettleStockInvestment(GetUserId(Component), TransactionId, Payout,
 		[WeakThis, WeakComponent, Payout, bReleaseAfter, bNotifyResult, Callback](const bool bSucceeded)
 	{
 		UMiniGameSubsystem* Subsystem = WeakThis.Get();
@@ -931,9 +937,12 @@ void UMiniGameSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 	if (const TWeakObjectPtr<UMiniGameComponent>* Active = ActiveComponents.Find(UserKey);
 		Active && Active->IsValid())
 	{
-		ExitGameInternal(Active->Get(), [this, UserId](const bool bSucceeded)
+		// 弱引用服务器子系统，避免裸 this 在退出解绑后失效导致保存参与者回调丢失。
+		const TWeakObjectPtr<UServerSubsystem> WeakServer(GetGameInstance()
+			? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr);
+		ExitGameInternal(Active->Get(), [WeakServer, UserId](const bool bSucceeded)
 		{
-			if (UServerSubsystem* Server = GetGameInstance() ? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+			if (UServerSubsystem* Server = WeakServer.Get())
 			{
 				Server->CompletePlayerSave(UserId, MiniGameSaveParticipant, bSucceeded);
 			}

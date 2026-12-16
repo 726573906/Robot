@@ -51,6 +51,7 @@
 namespace
 {
 	const FName StreamingDamageImmunitySource(TEXT("LevelStreamingTeleport"));
+	const FName MiniGameDamageImmunitySource(TEXT("MiniGameLock"));
 	constexpr float TreasureChestRewardReadTickSeconds = 0.1f;
 
 	const FItemData* FindClientItemAtSlot(const UInventoryComponent* Inventory, const int32 Slot)
@@ -119,64 +120,117 @@ ARobotPlayerController::ARobotPlayerController(const FObjectInitializer& ObjectI
 
 void ARobotPlayerController::Server_LockHero()
 {
-	if (!HasAuthority() || bHeroLockedForStreaming)
+	Server_AcquireHeroLock(false);
+}
+
+void ARobotPlayerController::Server_UnlockHero()
+{
+	Server_ReleaseHeroLock(false);
+}
+
+bool ARobotPlayerController::Server_AcquireHeroLock(const bool bForMiniGame)
+{
+	if (!HasAuthority())
 	{
-		return;
+		return false;
 	}
-	bHeroLockedForStreaming = true;
-	SetIgnoreMoveInput(true);
-	SetIgnoreLookInput(true);
+	if (bForMiniGame)
+	{
+		if (MiniGameHeroLockCount > 0)
+		{
+			return true;
+		}
+		++MiniGameHeroLockCount;
+	}
+	else
+	{
+		if (bHeroLockedForStreaming)
+		{
+			return true;
+		}
+		bHeroLockedForStreaming = true;
+	}
+	const bool bWasLocked = ActiveHeroLockCount > 0;
+	++ActiveHeroLockCount;
+	// 每个持有者使用独立免疫来源，释放一方不会移除另一方的免疫。
+	const FName ImmunitySource = bForMiniGame
+		? MiniGameDamageImmunitySource : StreamingDamageImmunitySource;
 	if (ARobotPlayerState* RobotPlayerState = GetRobotPlayerState())
 	{
 		if (URobotAbilitySystemComponent* AbilitySystem = RobotPlayerState->GetRobotAbilitySystemComponent())
 		{
-			AbilitySystem->Server_AddDamageImmunitySource(StreamingDamageImmunitySource);
+			AbilitySystem->Server_AddDamageImmunitySource(ImmunitySource);
 		}
 	}
-	if (ACharacter* CharacterPawn = Cast<ACharacter>(GetPawn()))
+	if (!bWasLocked)
 	{
-		StreamingLockedPawn = CharacterPawn;
-		bStreamingPawnWasDamageable = CharacterPawn->CanBeDamaged();
-		CharacterPawn->SetCanBeDamaged(false);
-		if (UCharacterMovementComponent* Movement = CharacterPawn->GetCharacterMovement())
+		SetIgnoreMoveInput(true);
+		SetIgnoreLookInput(true);
+		if (ACharacter* CharacterPawn = Cast<ACharacter>(GetPawn()))
 		{
-			Movement->StopMovementImmediately();
-			Movement->DisableMovement();
+			StreamingLockedPawn = CharacterPawn;
+			bStreamingPawnWasDamageable = CharacterPawn->CanBeDamaged();
+			CharacterPawn->SetCanBeDamaged(false);
+			if (UCharacterMovementComponent* Movement = CharacterPawn->GetCharacterMovement())
+			{
+				Movement->StopMovementImmediately();
+				Movement->DisableMovement();
+			}
 		}
 	}
+	return true;
 }
 
-void ARobotPlayerController::Server_UnlockHero()
+void ARobotPlayerController::Server_ReleaseHeroLock(const bool bForMiniGame)
 {
 	if (!HasAuthority())
 	{
 		return;
 	}
+	// 本方未持锁时不触碰共享状态，避免副本流送和小游戏互相解锁。
+	if (bForMiniGame)
+	{
+		if (MiniGameHeroLockCount <= 0)
+		{
+			return;
+		}
+		--MiniGameHeroLockCount;
+	}
+	else
+	{
+		if (!bHeroLockedForStreaming)
+		{
+			return;
+		}
+		bHeroLockedForStreaming = false;
+	}
+	--ActiveHeroLockCount;
+	const FName ImmunitySource = bForMiniGame
+		? MiniGameDamageImmunitySource : StreamingDamageImmunitySource;
 	if (ARobotPlayerState* RobotPlayerState = GetRobotPlayerState())
 	{
 		if (URobotAbilitySystemComponent* AbilitySystem = RobotPlayerState->GetRobotAbilitySystemComponent())
 		{
-			AbilitySystem->Server_RemoveDamageImmunitySource(StreamingDamageImmunitySource);
+			AbilitySystem->Server_RemoveDamageImmunitySource(ImmunitySource);
 		}
+	}
+	if (ActiveHeroLockCount > 0)
+	{
+		return;
 	}
 	if (AActor* LockedPawn = StreamingLockedPawn.Get())
 	{
 		LockedPawn->SetCanBeDamaged(bStreamingPawnWasDamageable);
 	}
 	StreamingLockedPawn.Reset();
-	if (!bHeroLockedForStreaming)
-	{
-		return;
-	}
-	bHeroLockedForStreaming = false;
-	const bool bKeepDeathStateLocked = !CanPerformGameplayActions();
-	SetIgnoreMoveInput(bKeepDeathStateLocked);
-	SetIgnoreLookInput(bKeepDeathStateLocked);
+	const bool bKeepHeroLocked = !CanPerformGameplayActions();
+	SetIgnoreMoveInput(bKeepHeroLocked);
+	SetIgnoreLookInput(bKeepHeroLocked);
 	if (ACharacter* CharacterPawn = Cast<ACharacter>(GetPawn()))
 	{
 		if (UCharacterMovementComponent* Movement = CharacterPawn->GetCharacterMovement())
 		{
-			if (bKeepDeathStateLocked)
+			if (bKeepHeroLocked)
 			{
 				Movement->StopMovementImmediately();
 				Movement->DisableMovement();
@@ -191,20 +245,12 @@ void ARobotPlayerController::Server_UnlockHero()
 
 bool ARobotPlayerController::Server_LockHeroForMiniGame()
 {
-	if (!HasAuthority() || bHeroLockedForStreaming)
-	{
-		return false;
-	}
-	Server_LockHero();
-	return bHeroLockedForStreaming;
+	return Server_AcquireHeroLock(true);
 }
 
 void ARobotPlayerController::Server_UnlockHeroForMiniGame()
 {
-	if (HasAuthority())
-	{
-		Server_UnlockHero();
-	}
+	Server_ReleaseHeroLock(true);
 }
 
 void ARobotPlayerController::PostInitializeComponents()

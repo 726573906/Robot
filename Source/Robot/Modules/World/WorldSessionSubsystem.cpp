@@ -18,6 +18,21 @@
 #include "Robot/Modules/World/WorldRegistrySubsystem.h"
 #include "TimerManager.h"
 
+namespace
+{
+	/** 回滚写必须带回调，否则注册记录残留时没有任何日志或提示。 */
+	FRobotWriteSaveCallback MakeWorldRollbackCallback(const FString& WorldId)
+	{
+		return [WorldId](const bool bSucceeded)
+		{
+			if (!bSucceeded)
+			{
+				UE_LOG(LogTemp, Error, TEXT("世界注册记录回滚失败，WorldId=%s；该记录可能残留，请检查存档服务。"), *WorldId);
+			}
+		};
+	}
+}
+
 void UWorldSessionSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
@@ -108,12 +123,21 @@ void UWorldSessionSubsystem::ResetLocalSessionState()
 		World->GetTimerManager().ClearTimer(JoinTimeoutHandle);
 		World->GetTimerManager().ClearTimer(SearchTimeoutHandle);
 	}
+	// 返回主菜单时同时清理当前世界与冻结的存档命名空间，避免下次创建串档。
+	if (UGameInstance* GameInstance = GetGameInstance())
+	{
+		if (UWorldContextSubsystem* Context = GameInstance->GetSubsystem<UWorldContextSubsystem>())
+		{
+			Context->ClearCurrentWorld();
+		}
+	}
 	if (bPendingCreateRegistrationRollback && PendingCreateWorld.IsSet())
 	{
 		// 返回主菜单时若新世界只完成了注册阶段，删除该半成品记录。
 		if (UWorldRegistrySubsystem* Registry = GetGameInstance()->GetSubsystem<UWorldRegistrySubsystem>())
 		{
-			Registry->Server_RemoveWorld(PendingCreateWorld->WorldId, FRobotWriteSaveCallback());
+			const FString WorldId = PendingCreateWorld->WorldId;
+			Registry->Server_RemoveWorld(WorldId, MakeWorldRollbackCallback(WorldId));
 		}
 	}
 	ActiveSearchRequest = nullptr;
@@ -457,7 +481,7 @@ void UWorldSessionSubsystem::Req_CreateWorldSession(APlayerController* HostingPl
 		{
 			if (bSaved && CurrentRegistry)
 			{
-				CurrentRegistry->Server_RemoveWorld(Info.WorldId, FRobotWriteSaveCallback());
+				CurrentRegistry->Server_RemoveWorld(Info.WorldId, MakeWorldRollbackCallback(Info.WorldId));
 			}
 			return;
 		}
@@ -492,7 +516,7 @@ void UWorldSessionSubsystem::Req_CreateWorldSession(APlayerController* HostingPl
 			}
 			if (CurrentRegistry)
 			{
-				CurrentRegistry->Server_RemoveWorld(Info.WorldId, FRobotWriteSaveCallback());
+				CurrentRegistry->Server_RemoveWorld(Info.WorldId, MakeWorldRollbackCallback(Info.WorldId));
 			}
 			Subsystem->OnWorldCreateFinished.Broadcast(
 				ERobotWorldOperationResult::InvalidRequest,
@@ -512,7 +536,7 @@ void UWorldSessionSubsystem::Req_CreateWorldSession(APlayerController* HostingPl
 			}
 			if (CurrentRegistry)
 			{
-				CurrentRegistry->Server_RemoveWorld(Info.WorldId, FRobotWriteSaveCallback());
+				CurrentRegistry->Server_RemoveWorld(Info.WorldId, MakeWorldRollbackCallback(Info.WorldId));
 			}
 			Subsystem->OnWorldCreateFinished.Broadcast(
 				ERobotWorldOperationResult::InvalidRequest,
@@ -635,7 +659,7 @@ void UWorldSessionSubsystem::HandleCreateSessionComplete(const FOnlineResultInfo
 		{
 			if (UWorldRegistrySubsystem* Registry = GetGameInstance()->GetSubsystem<UWorldRegistrySubsystem>())
 			{
-				Registry->Server_RemoveWorld(WorldId, FRobotWriteSaveCallback());
+				Registry->Server_RemoveWorld(WorldId, MakeWorldRollbackCallback(WorldId));
 			}
 		}
 		OnWorldCreateFinished.Broadcast(ERobotWorldOperationResult::OnlineError, Result.ErrorText);
@@ -677,7 +701,7 @@ void UWorldSessionSubsystem::HandleCreateTimeout()
 	{
 		if (UWorldRegistrySubsystem* Registry = GetGameInstance()->GetSubsystem<UWorldRegistrySubsystem>())
 		{
-			Registry->Server_RemoveWorld(WorldId, FRobotWriteSaveCallback());
+			Registry->Server_RemoveWorld(WorldId, MakeWorldRollbackCallback(WorldId));
 		}
 	}
 	if (UCommonSessionSubsystem* CommonSession = GetGameInstance()->GetSubsystem<UCommonSessionSubsystem>())

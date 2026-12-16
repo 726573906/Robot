@@ -18,6 +18,8 @@
 namespace
 {
 	const FName Participant(TEXT("Planting"));
+	/** 单笔种植事务等待存档收敛的最大重试次数；超过后清理日志并释放建筑锁。 */
+	constexpr int32 MaxPlantingTransactionRetries = 60;
 	FString BuildingId(const UActorComponent* C) { const ABaseBuilding* B=C?Cast<ABaseBuilding>(C->GetOwner()):nullptr; return B?B->GetUniqueId():FString(); }
 	const FItemData* SlotItem(const UInventoryComponent* I,int32 Slot) { return I?I->ItemDatas.ItemDatas.FindByPredicate([Slot](const FItemData& X){return X.Slot==Slot&&X.Count>0;}):nullptr; }
 	float ParsePercent(const FString& Value) { return FMath::Clamp(Value.IsEmpty()?0.0f:FCString::Atof(*Value),0.0f,100.0f); }
@@ -25,14 +27,63 @@ namespace
 }
 
 void UPlantingSubsystem::Initialize(FSubsystemCollectionBase& C){Super::Initialize(C);BindServer(C);}
-void UPlantingSubsystem::Deinitialize(){if(UServerSubsystem* S=GetGameInstance()->GetSubsystem<UServerSubsystem>()){S->OnServerStartGame.RemoveAll(this);S->OnServerQuitGame.RemoveAll(this);S->OnServerPlayerReady.RemoveAll(this);} Planters.Reset();Hybridizers.Reset();ActiveBuildingOperations.Reset();PendingPlanters.Reset();PendingHybridizers.Reset();Super::Deinitialize();}
+void UPlantingSubsystem::Deinitialize(){if(UServerSubsystem* S=GetGameInstance()->GetSubsystem<UServerSubsystem>()){S->OnServerStartGame.RemoveAll(this);S->OnServerQuitGame.RemoveAll(this);S->OnServerPlayerReady.RemoveAll(this);} Planters.Reset();Hybridizers.Reset();ActiveBuildingOperations.Reset();TransactionRetryCounts.Reset();PendingPlanters.Reset();PendingHybridizers.Reset();Super::Deinitialize();}
 void UPlantingSubsystem::BindServer(FSubsystemCollectionBase& C){UServerSubsystem* S=C.InitializeDependency<UServerSubsystem>();S->RegisterSaveParticipant(Participant);S->OnServerStartGame.AddDynamic(this,&ThisClass::OnServerStartGame);S->OnServerQuitGame.AddDynamic(this,&ThisClass::OnServerQuitGame);S->OnServerPlayerReady.AddDynamic(this,&ThisClass::OnServerPlayerReady);}
 FString UPlantingSubsystem::GetSaveOwnerKey(const FUniqueNetIdRepl& U) const {if(U.IsValid())return Super::GetSaveOwnerKey(U);const UWorldContextSubsystem* W=GetGameInstance()->GetSubsystem<UWorldContextSubsystem>();const FString N=W?W->GetWorldSaveNamespace():FString();return N.IsEmpty()?FString():FString::Printf(TEXT("World_%s"),*N);}
 ERobotSaveScope UPlantingSubsystem::GetSaveScope(const FUniqueNetIdRepl& U) const{return U.IsValid()?ERobotSaveScope::Player:ERobotSaveScope::World;}
 TSubclassOf<UBaseSaveGame> UPlantingSubsystem::GetSaveGameClass(){return UPlantingSaveGame::StaticClass();}
-void UPlantingSubsystem::OnServerStartGame(const FUniqueNetIdRepl& U){if(!U.IsValid())return;PendingPlayers.Add(RobotPlayerIdentity::MakeKey(U),U);if(bReady){if(UServerSubsystem* S=GetGameInstance()->GetSubsystem<UServerSubsystem>())S->CompletePlayerLoad(U,Participant,true);PendingPlayers.Remove(RobotPlayerIdentity::MakeKey(U));return;}if(bLoading)return;bLoading=true;Server_LoadSaveGame(FUniqueNetIdRepl(),[this](bool Ok,UBaseSaveGame* O){bLoading=false;if(!Ok||!Cast<UPlantingSaveGame>(O))if(!GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl()))InitSaveGame(FUniqueNetIdRepl());bReady=GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl())!=nullptr;auto PP=PendingPlanters;auto PH=PendingHybridizers;PendingPlanters.Reset();PendingHybridizers.Reset();for(auto C:PP)if(C.IsValid())RegisterPlanter(C.Get());for(auto C:PH)if(C.IsValid())RegisterHybridizer(C.Get());if(UServerSubsystem* S=GetGameInstance()->GetSubsystem<UServerSubsystem>())for(const auto& P:PendingPlayers)S->CompletePlayerLoad(P.Value,Participant,bReady);PendingPlayers.Reset();});}
+void UPlantingSubsystem::OnServerStartGame(const FUniqueNetIdRepl& U)
+{
+	if (!U.IsValid()) return;
+	PendingPlayers.Add(RobotPlayerIdentity::MakeKey(U), U);
+	if (bReady)
+	{
+		if (UServerSubsystem* S = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+			S->CompletePlayerLoad(U, Participant, true);
+		PendingPlayers.Remove(RobotPlayerIdentity::MakeKey(U));
+		return;
+	}
+	if (bLoading) return;
+	bLoading = true;
+	const TWeakObjectPtr<UPlantingSubsystem> WeakThis(this);
+	Server_LoadSaveGame(FUniqueNetIdRepl(), [WeakThis](bool Ok, UBaseSaveGame* O)
+	{
+		UPlantingSubsystem* Self = WeakThis.Get();
+		if (!Self) return;
+		Self->bLoading = false;
+		if ((!Ok || !Cast<UPlantingSaveGame>(O))
+			&& !Self->GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl()))
+		{
+			Self->InitSaveGame(FUniqueNetIdRepl());
+		}
+		Self->bReady = Self->GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl()) != nullptr;
+		const TArray<TWeakObjectPtr<UPlantingBuildingComponent>> PP = Self->PendingPlanters;
+		const TArray<TWeakObjectPtr<USeedHybridBuildingComponent>> PH = Self->PendingHybridizers;
+		Self->PendingPlanters.Reset();
+		Self->PendingHybridizers.Reset();
+		for (const TWeakObjectPtr<UPlantingBuildingComponent>& C : PP)
+			if (C.IsValid()) Self->RegisterPlanter(C.Get());
+		for (const TWeakObjectPtr<USeedHybridBuildingComponent>& C : PH)
+			if (C.IsValid()) Self->RegisterHybridizer(C.Get());
+		if (UServerSubsystem* S = Self->GetGameInstance()->GetSubsystem<UServerSubsystem>())
+			for (const TPair<FString, FUniqueNetIdRepl>& P : Self->PendingPlayers)
+				S->CompletePlayerLoad(P.Value, Participant, Self->bReady);
+		Self->PendingPlayers.Reset();
+	});
+}
 void UPlantingSubsystem::OnServerPlayerReady(const FUniqueNetIdRepl& U,const bool bLoadSucceeded){if(bLoadSucceeded&&bReady)RecoverPlayerTransactions(U);}
-void UPlantingSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& U){ServerSaveGame(FUniqueNetIdRepl(),[this,U](bool Ok){if(UServerSubsystem* S=GetGameInstance()->GetSubsystem<UServerSubsystem>())S->CompletePlayerSave(U,Participant,Ok);});}
+void UPlantingSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& U)
+{
+	const TWeakObjectPtr<UPlantingSubsystem> WeakThis(this);
+	ServerSaveGame(FUniqueNetIdRepl(), [WeakThis, U](bool Ok)
+	{
+		if (UPlantingSubsystem* Self = WeakThis.Get())
+		{
+			if (UServerSubsystem* S = Self->GetGameInstance()->GetSubsystem<UServerSubsystem>())
+				S->CompletePlayerSave(U, Participant, Ok);
+		}
+	});
+}
 UPlantingConfigDataAsset* UPlantingSubsystem::GetConfig() const {UPlantingConfigDataAsset* A=nullptr;if(UDataAssetSubsystem* D=GetGameInstance()->GetSubsystem<UDataAssetSubsystem>())D->GetConfigDataAsset(UPlantingConfigDataAsset::GetPlantingConfigDataAssetName(),A);return A;}
 int64 UPlantingSubsystem::GetNow() const {const UBuildingManagerSubsystem* B=GetGameInstance()->GetSubsystem<UBuildingManagerSubsystem>();return B?B->GetNow():FDateTime::UtcNow().ToUnixTimestamp();}
 void UPlantingSubsystem::SaveWorld(const FRobotWriteSaveCallback& C){Server_SaveSaveGame(FUniqueNetIdRepl(),GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl()),C);}
@@ -211,7 +262,7 @@ void UPlantingSubsystem::ProcessTransaction(const FUniqueNetIdRepl& UserId,
 							CurrentSubsystem->ActiveBuildingOperations.Remove(RetryJournal->BuildingUniqueId);
 						}
 					}
-					CurrentSubsystem->ScheduleTransactionRetry(UserId, TransactionId);
+					CurrentSubsystem->ScheduleTransactionRetry(UserId, TransactionId, Callback);
 				}
 				if (Callback) Callback(EPlantingOperationResult::Invalid, FString(), 0);
 			});
@@ -233,7 +284,7 @@ void UPlantingSubsystem::FinishTransaction(const FUniqueNetIdRepl& UserId,
 				ActiveBuildingOperations.Remove(Journal->BuildingUniqueId);
 			}
 		}
-		ScheduleTransactionRetry(UserId, TransactionId);
+		ScheduleTransactionRetry(UserId, TransactionId, Callback);
 		if (Callback) Callback(EPlantingOperationResult::Invalid, FString(), 0);
 		return;
 	}
@@ -258,11 +309,12 @@ void UPlantingSubsystem::FinishTransaction(const FUniqueNetIdRepl& UserId,
 							Subsystem->ActiveBuildingOperations.Remove(Pending->BuildingUniqueId);
 						}
 					}
-					Subsystem->ScheduleTransactionRetry(UserId, TransactionId);
+					Subsystem->ScheduleTransactionRetry(UserId, TransactionId, Callback);
 				}
 				if (Callback) Callback(EPlantingOperationResult::Invalid, FString(), 0);
 				return;
 			}
+			Subsystem->TransactionRetryCounts.Remove(TransactionId);
 			Subsystem->SaveWorld([WeakThis, UserId, Journal, SuccessResult,
 				ResultItemId, ResultCount, Callback](const bool bJournalCleared)
 			{
@@ -275,7 +327,7 @@ void UPlantingSubsystem::FinishTransaction(const FUniqueNetIdRepl& UserId,
 						{
 							CurrentSave->PendingTransactions.Add(Journal.TransactionId, Journal);
 						}
-						CurrentSubsystem->ScheduleTransactionRetry(UserId, Journal.TransactionId);
+						CurrentSubsystem->ScheduleTransactionRetry(UserId, Journal.TransactionId, Callback);
 					}
 					CurrentSubsystem->ActiveBuildingOperations.Remove(Journal.BuildingUniqueId);
 				}
@@ -301,6 +353,7 @@ void UPlantingSubsystem::RollbackPreparedTransaction(const FUniqueNetIdRepl& Use
 		return;
 	}
 	SaveGame->PendingTransactions.RemoveAndCopyValue(TransactionId, Journal);
+	TransactionRetryCounts.Remove(TransactionId);
 	ApplyTransactionWorldState(Journal, false);
 	const TWeakObjectPtr<UPlantingSubsystem> WeakThis(this);
 	SaveWorld([WeakThis, UserId, Journal, Callback](const bool bSaved)
@@ -314,7 +367,7 @@ void UPlantingSubsystem::RollbackPreparedTransaction(const FUniqueNetIdRepl& Use
 					Current->PendingTransactions.Add(Journal.TransactionId, Journal);
 					Subsystem->ApplyTransactionWorldState(Journal, true);
 				}
-				Subsystem->ScheduleTransactionRetry(UserId, Journal.TransactionId);
+				Subsystem->ScheduleTransactionRetry(UserId, Journal.TransactionId, Callback);
 			}
 			Subsystem->ActiveBuildingOperations.Remove(Journal.BuildingUniqueId);
 		}
@@ -323,27 +376,56 @@ void UPlantingSubsystem::RollbackPreparedTransaction(const FUniqueNetIdRepl& Use
 }
 
 void UPlantingSubsystem::ScheduleTransactionRetry(const FUniqueNetIdRepl& UserId,
-	const FString& TransactionId)
+	const FString& TransactionId, const FPlantingOperationCallback& Callback)
 {
-	if (!GetWorld() || !UserId.IsValid() || TransactionId.IsEmpty()) return;
+	UWorld* World = GetWorld();
+	if (!World || !UserId.IsValid() || TransactionId.IsEmpty()) return;
+	int32& RetryCount = TransactionRetryCounts.FindOrAdd(TransactionId);
+	if (RetryCount >= MaxPlantingTransactionRetries)
+	{
+		UE_LOG(LogTemp, Error,
+			TEXT("种植事务存档重试超时，清理未完成日志并释放建筑锁等待登录恢复。TransactionId=%s"),
+			*TransactionId);
+		TransactionRetryCounts.Remove(TransactionId);
+		if (UPlantingSaveGame* SaveGame = GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl()))
+		{
+			if (const FPlantingTransactionJournal* Journal =
+				SaveGame->PendingTransactions.Find(TransactionId))
+			{
+				ActiveBuildingOperations.Remove(Journal->BuildingUniqueId);
+			}
+			SaveGame->PendingTransactions.Remove(TransactionId);
+		}
+		if (Callback) Callback(EPlantingOperationResult::Invalid, FString(), 0);
+		RecoverPlayerTransactions(UserId);
+		return;
+	}
+	++RetryCount;
 	const TWeakObjectPtr<UPlantingSubsystem> WeakThis(this);
 	FTimerDelegate Retry;
-	Retry.BindLambda([WeakThis, UserId, TransactionId]()
+	// 续接回调随重试一起传入，保证恢复链上的后续日志继续处理。
+	Retry.BindLambda([WeakThis, UserId, TransactionId, Callback]()
 	{
 		UPlantingSubsystem* Subsystem = WeakThis.Get();
 		UPlantingSaveGame* SaveGame = Subsystem
 			? Subsystem->GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl()) : nullptr;
 		const FPlantingTransactionJournal* Journal = SaveGame
 			? SaveGame->PendingTransactions.Find(TransactionId) : nullptr;
-		if (Subsystem && Journal
-			&& !Subsystem->ActiveBuildingOperations.Contains(Journal->BuildingUniqueId))
+		if (!Subsystem || !Journal)
 		{
-			Subsystem->ProcessTransaction(UserId, TransactionId,
-				EPlantingOperationResult::Accepted, FString(), 0, FPlantingOperationCallback());
+			if (Callback) Callback(EPlantingOperationResult::Invalid, FString(), 0);
+			return;
 		}
+		if (Subsystem->ActiveBuildingOperations.Contains(Journal->BuildingUniqueId))
+		{
+			Subsystem->ScheduleTransactionRetry(UserId, TransactionId, Callback);
+			return;
+		}
+		Subsystem->ProcessTransaction(UserId, TransactionId,
+			EPlantingOperationResult::Accepted, FString(), 0, Callback);
 	});
 	FTimerHandle RetryHandle;
-	GetWorld()->GetTimerManager().SetTimer(RetryHandle, Retry, 1.0f, false);
+	World->GetTimerManager().SetTimer(RetryHandle, Retry, 1.0f, false);
 }
 
 void UPlantingSubsystem::RecoverPlayerTransactions(const FUniqueNetIdRepl& UserId)
@@ -522,11 +604,11 @@ void UPlantingSubsystem::Server_TakeHybridSeed(ARobotPlayerState* P,USeedHybridB
 
 EPlantingOperationResult UPlantingSubsystem::Server_StartHybrid(USeedHybridBuildingComponent* C)
 {
-	UPlantingSaveGame* S=GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl());const FString I=BuildingId(C);FSeedHybridBuildingState* Ptr=S?S->Hybridizers.Find(I):nullptr;if(I.IsEmpty()||HasPendingBuildingTransaction(I)||!Ptr||Ptr->bRunning||Ptr->bFinished||Ptr->SeedA.Count<=0||Ptr->SeedB.Count<=0||Ptr->SeedA.ItemId==Ptr->SeedB.ItemId)return EPlantingOperationResult::Invalid;const FSeedHybridBuildingState Old=*Ptr;FSeedHybridBuildingState New=Old;FSeedHybridConfig Config;const bool Found=GetConfig()&&GetConfig()->GetHybridBySeeds(New.SeedA.ItemId,New.SeedB.ItemId,Config);New.SeedA.Count=0;New.SeedB.Count=0;New.bRunning=true;New.bFinished=false;New.bSuccess=Found&&FMath::FRandRange(0.f,100.f)<Config.SuccessChancePercent;New.ResultItemId=New.bSuccess?Config.ResultItemId:FString();New.ReadyUnixSeconds=GetNow()+(Found?Config.HybridSeconds:60);ActiveBuildingOperations.Add(I);ApplyHybridState(I,New);SaveWorld([this,I,Old](const bool bSaved){if(!bSaved)ApplyHybridState(I,Old);ActiveBuildingOperations.Remove(I);});return EPlantingOperationResult::Accepted;
+	UPlantingSaveGame* S=GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl());const FString I=BuildingId(C);FSeedHybridBuildingState* Ptr=S?S->Hybridizers.Find(I):nullptr;if(I.IsEmpty()||HasPendingBuildingTransaction(I)||!Ptr||Ptr->bRunning||Ptr->bFinished||Ptr->SeedA.Count<=0||Ptr->SeedB.Count<=0||Ptr->SeedA.ItemId==Ptr->SeedB.ItemId)return EPlantingOperationResult::Invalid;const FSeedHybridBuildingState Old=*Ptr;FSeedHybridBuildingState New=Old;FSeedHybridConfig Config;const bool Found=GetConfig()&&GetConfig()->GetHybridBySeeds(New.SeedA.ItemId,New.SeedB.ItemId,Config);New.SeedA.Count=0;New.SeedB.Count=0;New.bRunning=true;New.bFinished=false;New.bSuccess=Found&&FMath::FRandRange(0.f,100.f)<Config.SuccessChancePercent;New.ResultItemId=New.bSuccess?Config.ResultItemId:FString();New.ReadyUnixSeconds=GetNow()+(Found?Config.HybridSeconds:60);ActiveBuildingOperations.Add(I);ApplyHybridState(I,New);const TWeakObjectPtr<UPlantingSubsystem> WeakThis(this);SaveWorld([WeakThis,I,Old](const bool bSaved){if(UPlantingSubsystem* Self=WeakThis.Get()){if(!bSaved)Self->ApplyHybridState(I,Old);Self->ActiveBuildingOperations.Remove(I);}});return EPlantingOperationResult::Accepted;
 }
 
 void UPlantingSubsystem::Server_CollectHybrid(ARobotPlayerState* P,USeedHybridBuildingComponent* C,int32 InventorySlot,const FPlantingOperationCallback& Done)
 {
 	if (!P || !P->HasAuthority() || !P->CanPerformGameplayActions() || !C || !C->Server_IsWithinAccessRange(P->GetPawn()) || InventorySlot < 0) { Done(EPlantingOperationResult::Invalid,FString(),0); return; }
-	UPlantingSaveGame* S=GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl());const FString I=BuildingId(C);FSeedHybridBuildingState* Ptr=S?S->Hybridizers.Find(I):nullptr;if(I.IsEmpty()||HasPendingBuildingTransaction(I)||!Ptr||(!Ptr->bRunning&&!Ptr->bFinished)){Done(EPlantingOperationResult::NotFound,FString(),0);return;}if(Ptr->bRunning&&GetNow()<Ptr->ReadyUnixSeconds){Done(EPlantingOperationResult::NotReady,FString(),0);return;}FSeedHybridBuildingState Old=*Ptr;Old.bRunning=false;Old.bFinished=true;if(!Old.bSuccess||Old.ResultItemId.IsEmpty()){ActiveBuildingOperations.Add(I);FSeedHybridBuildingState Empty;Empty.BuildingUniqueId=I;ApplyHybridState(I,Empty);SaveWorld([this,I,Old,Done](const bool Saved){if(!Saved)ApplyHybridState(I,Old);ActiveBuildingOperations.Remove(I);Done(Saved?EPlantingOperationResult::Mature:EPlantingOperationResult::Invalid,FString(),0);});return;}FPlantingTransactionJournal Journal;Journal.BuildingUniqueId=I;Journal.Target=EPlantingTransactionTarget::Hybridizer;Journal.bPreviousStateExists=true;Journal.PreviousHybridState=Old;Journal.bCommittedStateExists=false;Journal.InventorySlot=InventorySlot;Journal.InventoryChange.Slot=InventorySlot;Journal.InventoryChange.ItemId=Old.ResultItemId;Journal.InventoryChange.Count=1;BeginTransaction(P->GetUniqueId(),Journal,EPlantingOperationResult::Mature,Old.ResultItemId,1,Done);
+	UPlantingSaveGame* S=GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl());const FString I=BuildingId(C);FSeedHybridBuildingState* Ptr=S?S->Hybridizers.Find(I):nullptr;if(I.IsEmpty()||HasPendingBuildingTransaction(I)||!Ptr||(!Ptr->bRunning&&!Ptr->bFinished)){Done(EPlantingOperationResult::NotFound,FString(),0);return;}if(Ptr->bRunning&&GetNow()<Ptr->ReadyUnixSeconds){Done(EPlantingOperationResult::NotReady,FString(),0);return;}FSeedHybridBuildingState Old=*Ptr;Old.bRunning=false;Old.bFinished=true;if(!Old.bSuccess||Old.ResultItemId.IsEmpty()){ActiveBuildingOperations.Add(I);FSeedHybridBuildingState Empty;Empty.BuildingUniqueId=I;ApplyHybridState(I,Empty);const TWeakObjectPtr<UPlantingSubsystem> WeakThis(this);SaveWorld([WeakThis,I,Old,Done](const bool Saved){if(UPlantingSubsystem* Self=WeakThis.Get()){if(!Saved)Self->ApplyHybridState(I,Old);Self->ActiveBuildingOperations.Remove(I);}Done(Saved?EPlantingOperationResult::Mature:EPlantingOperationResult::Invalid,FString(),0);});return;}FPlantingTransactionJournal Journal;Journal.BuildingUniqueId=I;Journal.Target=EPlantingTransactionTarget::Hybridizer;Journal.bPreviousStateExists=true;Journal.PreviousHybridState=Old;Journal.bCommittedStateExists=false;Journal.InventorySlot=InventorySlot;Journal.InventoryChange.Slot=InventorySlot;Journal.InventoryChange.ItemId=Old.ResultItemId;Journal.InventoryChange.Count=1;BeginTransaction(P->GetUniqueId(),Journal,EPlantingOperationResult::Mature,Old.ResultItemId,1,Done);
 }

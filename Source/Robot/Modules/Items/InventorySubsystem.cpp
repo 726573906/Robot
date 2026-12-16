@@ -14,10 +14,15 @@
 #include "Robot/Modules/Items/InventoryComponent.h"
 #include "Robot/Modules/Login/ServerSubsystem.h"
 #include "Robot/Modules/Player/PlayerDataSubsystem.h"
+#include "TimerManager.h"
 
 namespace
 {
 	const FName InventorySaveParticipant(TEXT("Inventory"));
+
+	// 本地定时重试间隔与次数上限；约 30 秒后按“收益未落盘”退款收敛。
+	constexpr float RecoveryItemRetrySeconds = 1.0f;
+	constexpr int32 MaxRecoveryItemRetryTicks = 30;
 
 	FString MakeItemSignature(const int32 Slot, const FItemData& Item, const bool bExact)
 	{
@@ -48,6 +53,17 @@ void UInventorySubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
 	BindServer(Collection);
+}
+
+void UInventorySubsystem::Deinitialize()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(RecoveryItemRetryTimer);
+	}
+	DeferredRecoveryItemPayers.Empty();
+	DeferredRecoveryItemRetryCounts.Empty();
+	Super::Deinitialize();
 }
 
 TArray<FItemData> UInventorySubsystem::GetItemDatas(const FUniqueNetIdRepl& UserId)
@@ -634,18 +650,36 @@ void UInventorySubsystem::RecoverRecoveryItemTransactions(const FUniqueNetIdRepl
 		if (!PlayerData || !PlayerData->IsRuntimeDataLoaded(Journal.TargetUserId))
 		{
 			// 主动加载离线目标的运行态回执，避免付款玩家必须等待目标再次上线。
-			DeferredRecoveryItemPayers.Add(RobotPlayerIdentity::MakeKey(UserId), UserId);
+			const FString PayerKey = RobotPlayerIdentity::MakeKey(UserId);
+			DeferredRecoveryItemPayers.Add(PayerKey, UserId);
+			// 启动本地定时重试，收敛不依赖无关玩家的上线事件。
+			ScheduleRecoveryItemRetry();
 			if (PlayerData)
 			{
 				const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
 				PlayerData->EnsureRuntimeDataLoaded(Journal.TargetUserId,
 					[WeakThis, UserId](const bool bLoaded)
 					{
-						if (UInventorySubsystem* Subsystem = WeakThis.Get(); Subsystem && bLoaded)
+						UInventorySubsystem* Subsystem = WeakThis.Get();
+						if (!Subsystem) return;
+						const FString LoadedPayerKey = RobotPlayerIdentity::MakeKey(UserId);
+						if (bLoaded)
 						{
-							Subsystem->DeferredRecoveryItemPayers.Remove(
-								RobotPlayerIdentity::MakeKey(UserId));
+							Subsystem->DeferredRecoveryItemPayers.Remove(LoadedPayerKey);
+							Subsystem->DeferredRecoveryItemRetryCounts.Remove(LoadedPayerKey);
 							Subsystem->RecoverRecoveryItemTransactions(UserId);
+						}
+						else
+						{
+							// 加载失败也要靠本地定时器继续重试，不能只等回调成功。
+							Subsystem->ScheduleRecoveryItemRetry();
+						}
+						if (Subsystem->DeferredRecoveryItemPayers.IsEmpty())
+						{
+							if (UWorld* World = Subsystem->GetWorld())
+							{
+								World->GetTimerManager().ClearTimer(Subsystem->RecoveryItemRetryTimer);
+							}
 						}
 					});
 			}
@@ -674,7 +708,71 @@ void UInventorySubsystem::RetryPendingRecoveryItemTransactions()
 	DeferredRecoveryItemPayers.Reset();
 	for (const TPair<FString, FUniqueNetIdRepl>& Pair : Payers)
 	{
+		const int32 RetryCount = DeferredRecoveryItemRetryCounts.FindRef(Pair.Key) + 1;
+		if (RetryCount >= MaxRecoveryItemRetryTicks)
+		{
+			// 多次本地重试仍无法确认目标回执：按“收益未落盘”退款给付款方，保证事务收敛。
+			DeferredRecoveryItemRetryCounts.Remove(Pair.Key);
+			RefundDeferredRecoveryItems(Pair.Value);
+			continue;
+		}
+		DeferredRecoveryItemRetryCounts.Add(Pair.Key, RetryCount);
 		RecoverRecoveryItemTransactions(Pair.Value);
+	}
+	// 仍有未决付款方则维持本地重试；否则停止定时器并清理计数。
+	if (DeferredRecoveryItemPayers.IsEmpty())
+	{
+		DeferredRecoveryItemRetryCounts.Empty();
+		if (UWorld* World = GetWorld())
+		{
+			World->GetTimerManager().ClearTimer(RecoveryItemRetryTimer);
+		}
+	}
+	else
+	{
+		ScheduleRecoveryItemRetry();
+	}
+}
+
+void UInventorySubsystem::ScheduleRecoveryItemRetry()
+{
+	UWorld* World = GetWorld();
+	if (!World || DeferredRecoveryItemPayers.IsEmpty()
+		|| World->GetTimerManager().IsTimerActive(RecoveryItemRetryTimer))
+	{
+		return;
+	}
+	const TWeakObjectPtr<UInventorySubsystem> WeakThis(this);
+	World->GetTimerManager().SetTimer(RecoveryItemRetryTimer,
+		[WeakThis]()
+		{
+			if (UInventorySubsystem* Subsystem = WeakThis.Get())
+			{
+				Subsystem->RetryPendingRecoveryItemTransactions();
+			}
+		}, RecoveryItemRetrySeconds, false);
+}
+
+void UInventorySubsystem::RefundDeferredRecoveryItems(const FUniqueNetIdRepl& UserId)
+{
+	UItemSaveGame* SaveGame = GetSaveGame<UItemSaveGame>(UserId);
+	if (!SaveGame || !UserId.IsValid())
+	{
+		return;
+	}
+	TArray<FRecoveryItemTransactionJournal> Journals;
+	SaveGame->GetPendingRecoveryItemTransactions().GenerateValueArray(Journals);
+	for (const FRecoveryItemTransactionJournal& Journal : Journals)
+	{
+		RollbackRecoveryItemTransaction(UserId, Journal.TransactionId, Journal.OriginalItems,
+			[TransactionId = Journal.TransactionId](const bool bRolledBack)
+			{
+				if (!bRolledBack)
+				{
+					UE_LOG(LogTemp, Error,
+						TEXT("恢复道具事务超时退款失败，等待下次恢复。TransactionId=%s"), *TransactionId);
+				}
+			});
 	}
 }
 
@@ -1409,17 +1507,21 @@ void UInventorySubsystem::BindServer(FSubsystemCollectionBase& Collection)
 
 void UInventorySubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
-	Server_LoadSaveGame(UserId, [this, UserId](bool bWasSuccessful, UBaseSaveGame* InSaveGame)
+	Server_LoadSaveGame(UserId, [this, UserId](const bool bWasSuccessful, const bool bSaveNotFound, UBaseSaveGame* InSaveGame)
 	{
-		if (bWasSuccessful && Cast<UItemSaveGame>(InSaveGame))
+		if (!bWasSuccessful)
+		{
+			// 区分首次运行与损坏文件：损坏文件先隔离再建空存档，避免空档覆盖原文件。
+			EnsureSaveGameAfterLoad(UserId, bWasSuccessful, bSaveNotFound);
+		}
+		else if (!Cast<UItemSaveGame>(InSaveGame) && !GetSaveGame<UItemSaveGame>(UserId))
+		{
+			InitSaveGame(UserId);
+		}
+		if (GetSaveGame<UItemSaveGame>(UserId))
 		{
 			Init(UserId);
 			RecoverRecoveryItemTransactions(UserId);
-		}
-		else
-		{
-			InitSaveGame(UserId);
-			Init(UserId);
 		}
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{

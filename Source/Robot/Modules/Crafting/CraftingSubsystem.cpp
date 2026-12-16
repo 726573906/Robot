@@ -122,15 +122,17 @@ void UCraftingSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	}
 	bWorldLoadInProgress = true;
 	const FUniqueNetIdRepl WorldSaveId;
-	Server_LoadSaveGame(WorldSaveId, [this, WorldSaveId](const bool bLoaded, UBaseSaveGame* SaveGame)
+	Server_LoadSaveGame(WorldSaveId, [this, WorldSaveId](const bool bLoaded, const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 	{
 		bWorldLoadInProgress = false;
-		if (!bLoaded || !Cast<UCraftingSaveGame>(SaveGame))
+		if (!bLoaded)
 		{
-			if (!GetSaveGame<UCraftingSaveGame>(WorldSaveId))
-			{
-				InitSaveGame(WorldSaveId);
-			}
+			// 区分首次运行与损坏文件：损坏文件先隔离再建空存档，避免空档覆盖原文件。
+			EnsureSaveGameAfterLoad(WorldSaveId, bLoaded, bSaveNotFound);
+		}
+		else if (!Cast<UCraftingSaveGame>(SaveGame) && !GetSaveGame<UCraftingSaveGame>(WorldSaveId))
+		{
+			InitSaveGame(WorldSaveId);
 		}
 		bWorldSaveReady = GetSaveGame<UCraftingSaveGame>(WorldSaveId) != nullptr;
 		if (bWorldSaveReady)

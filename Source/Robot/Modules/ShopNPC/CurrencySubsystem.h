@@ -34,12 +34,12 @@ public:
 	/** 跨货币/背包存档执行银行兑换，并持久化恢复日志。 */
 	void ExecuteBankExchange(const FUniqueNetIdRepl& UserId, bool bDeposit, int64 Count,
 		const FRobotWriteSaveCallback& Callback);
-	/** 原子地把货币转入股票托管本金。 */
-	void ApplyStockInvestment(const FUniqueNetIdRepl& UserId, int64 Stake,
-		const FRobotWriteSaveCallback& Callback);
-	/** 原子地清空股票托管本金并发放结算金额。 */
-	void SettleStockInvestment(const FUniqueNetIdRepl& UserId, int64 Payout,
-		const FRobotWriteSaveCallback& Callback);
+	/** 原子地把货币转入股票托管本金；TransactionId 保证重复调用不重复扣款。 */
+	void ApplyStockInvestment(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
+		int64 Stake, const FRobotWriteSaveCallback& Callback);
+	/** 原子地清空股票托管本金并发放结算金额；TransactionId 保证重复调用不重复派彩。 */
+	void SettleStockInvestment(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
+		int64 Payout, const FRobotWriteSaveCallback& Callback);
 	int64 GetStockEscrow(const FUniqueNetIdRepl& UserId);
 
 	/** 校验物品是否属于货币类型；当前正式货币 ID 为 UItemID::GetMoney()。 */
@@ -55,8 +55,12 @@ protected:
 private:
 	ARobotPlayerState* FindPlayerState(const FUniqueNetIdRepl& UserId) const;
 	FString MakePendingTransactionKey(const FUniqueNetIdRepl& UserId, const FString& TransactionId) const;
+	/** 按玩家键在飞的银行兑换锁；防止双击产生两笔兑换日志。 */
+	bool TryBeginBankExchange(const FUniqueNetIdRepl& UserId);
+	void ReleaseBankExchangeLock(const FUniqueNetIdRepl& UserId);
 	TMap<FString, int64> PendingTransactionDeltas;
 	TMap<FString, TArray<FRobotWriteSaveCallback>> PendingTransactionCallbacks;
+	TSet<FString> ActiveBankExchangeUsers;
 	void ContinueBankExchange(const FUniqueNetIdRepl& UserId, const FString& TransactionId,
 		const FRobotWriteSaveCallback& Callback);
 	void AbortBankExchange(const FUniqueNetIdRepl& UserId, const FString& TransactionId,

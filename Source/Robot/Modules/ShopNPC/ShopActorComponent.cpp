@@ -688,6 +688,11 @@ void UShopSubsystem::ProcessPurchase(const FUniqueNetIdRepl& UserId, const FStri
 				? CurrentSave->PendingPurchases.Find(TransactionId) : nullptr;
 			if (!Subsystem || !CurrentSave || !CurrentJournal)
 			{
+				// 运行态或日志失效时也要释放事务锁，避免日志永久停留在恢复队列之外。
+				if (Subsystem)
+				{
+					Subsystem->ActivePurchaseTransactions.Remove(TransactionId);
+				}
 				if (Callback) Callback(false);
 				return;
 			}
@@ -741,6 +746,11 @@ void UShopSubsystem::ProcessPurchase(const FUniqueNetIdRepl& UserId, const FStri
 				? CurrentSave->PendingPurchases.Find(TransactionId) : nullptr;
 			if (!Subsystem || !CurrentSave || !CurrentJournal)
 			{
+				// 运行态或日志失效时也要释放事务锁，避免日志永久停留在恢复队列之外。
+				if (Subsystem)
+				{
+					Subsystem->ActivePurchaseTransactions.Remove(TransactionId);
+				}
 				if (Callback) Callback(false);
 				return;
 			}
@@ -785,6 +795,11 @@ void UShopSubsystem::ProcessPurchase(const FUniqueNetIdRepl& UserId, const FStri
 			? Subsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>() : nullptr;
 		if (!Subsystem || !CurrentSave || !CurrentJournal || !Inventory)
 		{
+			// 运行态或日志失效时也要释放事务锁，避免日志永久停留在恢复队列之外。
+			if (Subsystem)
+			{
+				Subsystem->ActivePurchaseTransactions.Remove(TransactionId);
+			}
 			if (Callback) Callback(false);
 			return;
 		}
@@ -930,9 +945,14 @@ void UShopSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 
 void UShopSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
-	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, UBaseSaveGame* SaveGame)
+	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 	{
-		if (!bSucceeded || !Cast<UShopSaveGame>(SaveGame))
+		if (!bSucceeded)
+		{
+			// 区分首次运行与损坏文件：损坏文件先隔离再建空存档，避免空档覆盖原文件。
+			EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
+		}
+		else if (!Cast<UShopSaveGame>(SaveGame) && !GetSaveGame<UShopSaveGame>(UserId))
 		{
 			InitSaveGame(UserId);
 		}

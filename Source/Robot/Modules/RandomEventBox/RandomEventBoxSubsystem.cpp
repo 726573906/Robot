@@ -100,41 +100,51 @@ void URandomEventBoxSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	if (bWorldLoadInProgress) return;
 	bWorldLoadInProgress = true;
 	const FUniqueNetIdRepl WorldId;
-	Server_LoadSaveGame(WorldId, [this, WorldId](const bool bSucceeded, UBaseSaveGame* Loaded)
+	const TWeakObjectPtr<URandomEventBoxSubsystem> WeakThis(this);
+	Server_LoadSaveGame(WorldId, [WeakThis, WorldId](const bool bSucceeded,
+		const bool bSaveNotFound, UBaseSaveGame* Loaded)
 	{
-		bWorldLoadInProgress = false;
-		if (!bSucceeded || !Cast<URandomEventBoxSaveGame>(Loaded))
+		if (URandomEventBoxSubsystem* Subsystem = WeakThis.Get())
 		{
-			if (!GetSaveGame<URandomEventBoxSaveGame>(WorldId)) InitSaveGame(WorldId);
+			Subsystem->bWorldLoadInProgress = false;
+			if (!bSucceeded || !Cast<URandomEventBoxSaveGame>(Loaded))
+			{
+				Subsystem->EnsureSaveGameAfterLoad(WorldId, bSucceeded, bSaveNotFound);
+			}
+			Subsystem->bWorldSaveReady = Subsystem->GetSaveGame<URandomEventBoxSaveGame>(WorldId) != nullptr;
+			if (Subsystem->bWorldSaveReady) Subsystem->InitializeRegisteredBoxes();
+			Subsystem->CompletePendingLoads(Subsystem->bWorldSaveReady);
 		}
-		bWorldSaveReady = GetSaveGame<URandomEventBoxSaveGame>(WorldId) != nullptr;
-		if (bWorldSaveReady) InitializeRegisteredBoxes();
-		CompletePendingLoads(bWorldSaveReady);
 	});
 }
 
 void URandomEventBoxSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 {
-	if (!bWorldDirty)
+	if (!bWorldDirty && !bWorldSaveInFlight)
 	{
 		if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 			Server->CompletePlayerSave(UserId, SaveParticipant, true);
 		return;
 	}
 	const FUniqueNetIdRepl WorldId;
-	if (URandomEventBoxSaveGame* Save = GetSaveGame<URandomEventBoxSaveGame>(WorldId))
+	if (!bWorldSaveReady || !GetSaveGame<URandomEventBoxSaveGame>(WorldId))
 	{
-		Server_SaveSaveGame(WorldId, Save, [this, UserId](const bool bSucceeded)
+		if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+			Server->CompletePlayerSave(UserId, SaveParticipant, false);
+		return;
+	}
+	// 同槽位已有在飞写入时只登记完成通知，不再并发写，避免回调互相覆盖脏标记。
+	const TWeakObjectPtr<URandomEventBoxSubsystem> WeakThis(this);
+	PendingWorldSaveCallbacks.Add([WeakThis, UserId](const bool bSucceeded)
+	{
+		if (URandomEventBoxSubsystem* Subsystem = WeakThis.Get())
 		{
-			bWorldDirty = !bSucceeded;
-			if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+			if (UServerSubsystem* Server = Subsystem->GetGameInstance()
+				? Subsystem->GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
 				Server->CompletePlayerSave(UserId, SaveParticipant, bSucceeded);
-		});
-	}
-	else if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
-	{
-		Server->CompletePlayerSave(UserId, SaveParticipant, false);
-	}
+		}
+	});
+	SaveWorldState();
 }
 
 void URandomEventBoxSubsystem::CompletePendingLoads(const bool bSucceeded)
@@ -396,15 +406,36 @@ void URandomEventBoxSubsystem::TickDrops()
 
 void URandomEventBoxSubsystem::SaveWorldState()
 {
-	if (!bWorldSaveReady) return;
+	if (!bWorldSaveReady || bWorldSaveInFlight) return;
 	const FUniqueNetIdRepl WorldId;
 	URandomEventBoxSaveGame* Save = GetSaveGame<URandomEventBoxSaveGame>(WorldId);
 	if (!Save) return;
-	Server_SaveSaveGame(WorldId, Save,
-		[this](const bool bSucceeded)
+	bWorldSaveInFlight = true;
+	bWorldDirty = false;
+	const TWeakObjectPtr<URandomEventBoxSubsystem> WeakThis(this);
+	Server_SaveSaveGame(WorldId, Save, [WeakThis](const bool bSucceeded)
+	{
+		if (URandomEventBoxSubsystem* Subsystem = WeakThis.Get())
 		{
-			bWorldDirty = !bSucceeded;
-		});
+			Subsystem->bWorldSaveInFlight = false;
+			if (!bSucceeded)
+			{
+				// 写失败保留脏标记，下一次变更或退出时重试，不在回调内立即重入。
+				Subsystem->bWorldDirty = true;
+			}
+			TArray<FRobotWriteSaveCallback> Callbacks = MoveTemp(Subsystem->PendingWorldSaveCallbacks);
+			Subsystem->PendingWorldSaveCallbacks.Reset();
+			for (FRobotWriteSaveCallback& Callback : Callbacks)
+			{
+				if (Callback) Callback(bSucceeded);
+			}
+			// 在飞期间产生的新变更不能在失败时覆盖原因，成功时补写一次。
+			if (bSucceeded && Subsystem->bWorldDirty)
+			{
+				Subsystem->SaveWorldState();
+			}
+		}
+	});
 }
 
 FString URandomEventBoxSubsystem::MakeDropId(const FString& BoxId)

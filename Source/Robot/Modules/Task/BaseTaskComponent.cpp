@@ -34,6 +34,10 @@
 namespace
 {
 	const FName TaskSaveParticipant(TEXT("Task"));
+	/** 净化事务阶段写盘的最大重试次数，超过后释放锁并保留日志等待登录恢复。 */
+	constexpr int32 MaxPurificationRetries = 60;
+	/** 净化阶段重试间隔秒数。 */
+	constexpr float PurificationRetryIntervalSeconds = 1.0f;
 
 	int32 GetCurrentTaskDay(const UObject* Context)
 	{
@@ -142,8 +146,7 @@ bool UTaskSaveGame::ValidateSaveData() const
 	{
 		const FPurificationTransactionJournal& Journal = Pair.Value;
 		if (Pair.Key.IsNone() || Journal.PurificationId != Pair.Key || Journal.TransactionId.IsEmpty()
-			|| !Journal.UserId.IsValid() || Journal.TaskId.IsEmpty() || Journal.ItemChanges.IsEmpty()
-			|| !RobotSaveDataValidation::AreItemEntriesValid(Journal.OriginalItems))
+			|| !Journal.UserId.IsValid() || Journal.TaskId.IsEmpty() || Journal.ItemChanges.IsEmpty())
 		{
 			return false;
 		}
@@ -1367,7 +1370,6 @@ void UTaskSubsystem::Server_SubmitPurification(const FUniqueNetIdRepl& UserId, c
 		return;
 	}
 	PendingPurificationIds.Add(PurificationId);
-	TArray<FItemData> OriginalItems = Inventory->GetItemDatas(UserId);
 	TArray<FItemData> Changes;
 	for (const FIdCount& Required : Config->RequiredItems)
 	{
@@ -1391,7 +1393,6 @@ void UTaskSubsystem::Server_SubmitPurification(const FUniqueNetIdRepl& UserId, c
 	Journal.PurificationId = PurificationId;
 	Journal.TaskId = Config->TaskId;
 	Journal.ItemChanges = Changes;
-	Journal.OriginalItems = OriginalItems;
 	WorldSave->PendingPurifications.Add(PurificationId, Journal);
 	const TWeakObjectPtr<UTaskSubsystem> WeakThis(this);
 	Server_SaveSaveGame(FUniqueNetIdRepl(), WorldSave,
@@ -1450,6 +1451,7 @@ void UTaskSubsystem::ContinuePurification(const FUniqueNetIdRepl& UserId, const 
 			if (!bInventorySaved)
 			{
 				Save->PendingPurifications.Remove(PurificationId);
+				Subsystem->PurificationRetryCounts.Remove(PurificationId);
 				Subsystem->Server_SaveSaveGame(FUniqueNetIdRepl(), Save,
 					[WeakThis, PurificationId, Callback](const bool)
 					{
@@ -1467,12 +1469,13 @@ void UTaskSubsystem::ContinuePurification(const FUniqueNetIdRepl& UserId, const 
 				{
 					if (UTaskSubsystem* Current = WeakThis.Get())
 					{
+						// 道具已扣且日志仍在，阶段写盘失败必须本会话内续接重试，否则再次提交会被拒。
 						if (bPhaseSaved) Current->ContinuePurification(UserId, PurificationId, Callback);
-						else
-						{
-							Current->PendingPurificationIds.Remove(PurificationId);
-							if (Callback) Callback(false);
-						}
+						else Current->SchedulePurificationRetry(UserId, PurificationId, Callback);
+					}
+					else if (Callback)
+					{
+						Callback(false);
 					}
 				});
 		});
@@ -1489,16 +1492,58 @@ void UTaskSubsystem::ContinuePurification(const FUniqueNetIdRepl& UserId, const 
 		[WeakThis, UserId, PurificationId, TaskId, Progress, Callback](const bool bWorldSaved)
 		{
 			UTaskSubsystem* Current = WeakThis.Get();
-			if (!Current || !bWorldSaved)
+			if (!Current)
 			{
-				if (Current) Current->PendingPurificationIds.Remove(PurificationId);
 				if (Callback) Callback(false);
+				return;
+			}
+			// 世界进度写盘失败时道具已扣、日志仍在，继续走会话内重试直到收敛。
+			if (!bWorldSaved)
+			{
+				Current->SchedulePurificationRetry(UserId, PurificationId, Callback);
 				return;
 			}
 			Current->Server_NotifyGameplayEvent(UserId, RobotTaskEvents::Purify, PurificationId.ToString());
 			Current->ApplyWorldTaskProgressToPlayers(TaskId, Progress);
 			Current->FinishPurification(UserId, PurificationId, Callback);
 		});
+}
+
+void UTaskSubsystem::SchedulePurificationRetry(const FUniqueNetIdRepl& UserId, const FName PurificationId,
+	const FRobotWriteSaveCallback& Callback)
+{
+	UWorld* World = GetWorld();
+	if (!World || !UserId.IsValid() || PurificationId.IsNone())
+	{
+		if (Callback) Callback(false);
+		return;
+	}
+	int32& RetryCount = PurificationRetryCounts.FindOrAdd(PurificationId);
+	if (RetryCount >= MaxPurificationRetries)
+	{
+		UE_LOG(LogTemp, Error,
+			TEXT("净化事务写盘重试超时，释放锁并保留日志等待登录恢复。PurificationId=%s"),
+			*PurificationId.ToString());
+		PurificationRetryCounts.Remove(PurificationId);
+		PendingPurificationIds.Remove(PurificationId);
+		if (Callback) Callback(false);
+		return;
+	}
+	++RetryCount;
+	const TWeakObjectPtr<UTaskSubsystem> WeakThis(this);
+	FTimerHandle RetryHandle;
+	// 续接回调随重试保留，确保阶段写盘失败后道具已扣的事务最终收敛。
+	World->GetTimerManager().SetTimer(RetryHandle, [WeakThis, UserId, PurificationId, Callback]()
+	{
+		if (UTaskSubsystem* Current = WeakThis.Get())
+		{
+			Current->ContinuePurification(UserId, PurificationId, Callback);
+		}
+		else if (Callback)
+		{
+			Callback(false);
+		}
+	}, PurificationRetryIntervalSeconds, false);
 }
 
 void UTaskSubsystem::FinishPurification(const FUniqueNetIdRepl& UserId, const FName PurificationId,
@@ -1518,26 +1563,47 @@ void UTaskSubsystem::FinishPurification(const FUniqueNetIdRepl& UserId, const FN
 	const FString TransactionId = Journal->TransactionId;
 	const TWeakObjectPtr<UTaskSubsystem> WeakThis(this);
 	Inventory->FinalizeInventoryTransaction(UserId, TransactionId,
-		[WeakThis, PurificationId, Callback](const bool bFinalized)
+		[WeakThis, UserId, PurificationId, Callback](const bool bFinalized)
 		{
 			UTaskSubsystem* Subsystem = WeakThis.Get();
 			UTaskSaveGame* Save = Subsystem
 				? Subsystem->GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl()) : nullptr;
-			if (!Subsystem || !Save || !bFinalized)
+			if (!Subsystem || !Save)
 			{
+				// 存档对象缺失时无法继续重试，释放锁避免该净化永久不可用。
 				if (Subsystem) Subsystem->PendingPurificationIds.Remove(PurificationId);
 				if (Callback) Callback(false);
 				return;
 			}
-			Save->PendingPurifications.Remove(PurificationId);
+			if (!bFinalized)
+			{
+				Subsystem->SchedulePurificationRetry(UserId, PurificationId, Callback);
+				return;
+			}
+			FPurificationTransactionJournal RemovedJournal;
+			Save->PendingPurifications.RemoveAndCopyValue(PurificationId, RemovedJournal);
+			Subsystem->PurificationRetryCounts.Remove(PurificationId);
 			Subsystem->Server_SaveSaveGame(FUniqueNetIdRepl(), Save,
-				[WeakThis, PurificationId, Callback](const bool bCleared)
+				[WeakThis, UserId, PurificationId, RemovedJournal, Callback](const bool bCleared)
 				{
-					if (UTaskSubsystem* Current = WeakThis.Get())
+					UTaskSubsystem* Current = WeakThis.Get();
+					if (!Current)
 					{
-						Current->PendingPurificationIds.Remove(PurificationId);
+						if (Callback) Callback(false);
+						return;
 					}
-					if (Callback) Callback(bCleared);
+					if (!bCleared)
+					{
+						// 日志移除未落盘，写回内存日志后续接重试，避免仅内存清除导致重复提交。
+						if (UTaskSaveGame* Restore = Current->GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl()))
+						{
+							Restore->PendingPurifications.Add(PurificationId, RemovedJournal);
+						}
+						Current->SchedulePurificationRetry(UserId, PurificationId, Callback);
+						return;
+					}
+					Current->PendingPurificationIds.Remove(PurificationId);
+					if (Callback) Callback(true);
 				});
 		});
 }

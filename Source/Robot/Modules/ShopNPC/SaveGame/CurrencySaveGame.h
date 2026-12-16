@@ -4,6 +4,18 @@
 #include "Robot/Core/SaveGame/BaseSaveGame.h"
 #include "CurrencySaveGame.generated.h"
 
+/** 股票结算回执：记录本次派彩与消费的托管本金，用于幂等与失败补偿。 */
+USTRUCT()
+struct FStockSettlementReceipt
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	int64 Payout = 0;
+	UPROPERTY()
+	int64 EscrowConsumed = 0;
+};
+
 USTRUCT()
 struct FBankExchangeJournal
 {
@@ -45,6 +57,12 @@ public:
 	/** 股票小游戏已扣除但尚未结算的本金；异常重启时原额退回。 */
 	UPROPERTY()
 	int64 StockEscrow = 0;
+	/** 股票投资回执：事务号 -> 投入本金；重复调用不再重复扣款。 */
+	UPROPERTY()
+	TMap<FString, int64> AppliedStockInvestments;
+	/** 股票结算回执：事务号 -> 派彩/消费托管；重复调用不再重复派彩。 */
+	UPROPERTY()
+	TMap<FString, FStockSettlementReceipt> AppliedStockSettlements;
 
 	bool HasAppliedTransaction(const FString& TransactionId) const
 	{
