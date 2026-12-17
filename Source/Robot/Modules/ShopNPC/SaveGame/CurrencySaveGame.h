@@ -48,7 +48,7 @@ public:
 	/** 已提交但尚未清理的货币事务，用于断线/重启恢复时保证幂等。 */
 	UPROPERTY()
 	TSet<FString> AppliedTransactions;
-	/** 在途事务对应的原始货币增量；旧存档可能只有 AppliedTransactions。 */
+	/** 在途事务对应的原始货币增量。 */
 	UPROPERTY()
 	TMap<FString, int64> AppliedTransactionDeltas;
 	/** 银行跨货币/背包存档事务；登录后依据两侧事务回执继续完成。 */

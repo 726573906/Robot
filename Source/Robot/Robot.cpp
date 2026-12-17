@@ -9,6 +9,7 @@ IMPLEMENT_PRIMARY_GAME_MODULE( FDefaultGameModuleImpl, Robot, "Robot" );
 
 #include "Misc/AutomationTest.h"
 #include "Robot/Core/SaveGame/BaseSaveGame.h"
+#include "Robot/Core/SaveGame/SaveGamePersistenceRules.h"
 #include "Robot/Modules/Buildings/SaveGame/BuildingDataSaveGame.h"
 #include "Robot/Modules/Pet/SaveGame/PetSaveGame.h"
 #include "Robot/Modules/Chest/Data/TreasureChestSaveGame.h"
@@ -34,8 +35,55 @@ bool FRobotBaseSaveValidationTest::RunTest(const FString& Parameters)
 	Save->SaveRevision = -1;
 	TestFalse(TEXT("Negative revision is rejected"), Save->ValidateSaveData());
 	Save->SaveRevision = 0;
+	Save->SchemaVersion = UBaseSaveGame::CurrentSchemaVersion - 1;
+	TestFalse(TEXT("Legacy schema is explicitly rejected"), Save->ValidateSaveData());
 	Save->SchemaVersion = UBaseSaveGame::CurrentSchemaVersion + 1;
 	TestFalse(TEXT("Unknown schema is rejected"), Save->ValidateSaveData());
+	Save->SchemaVersion = UBaseSaveGame::CurrentSchemaVersion;
+	Save->PlayerAccountId = TEXT("not-a-guid");
+	TestFalse(TEXT("Malformed permanent player identity is rejected"), Save->ValidateSaveData());
+	Save->PlayerAccountId = TEXT("11111111-1111-1111-1111-111111111111");
+	TestTrue(TEXT("Valid permanent player identity is accepted"), Save->ValidateSaveData());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRobotSavePersistenceRulesTest,
+	"Robot.Cpp.SaveGame.PersistenceRules",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRobotSavePersistenceRulesTest::RunTest(const FString& Parameters)
+{
+	using namespace RobotSavePersistenceRules;
+	TestEqual(TEXT("missing cloud file is explicit"),
+		ClassifyCloudReadOutcome(false, false, false), ECloudReadOutcome::NotFound);
+	TestEqual(TEXT("listed cloud read failure is retryable"),
+		ClassifyCloudReadOutcome(false, false, true), ECloudReadOutcome::NetworkFailure);
+	TestEqual(TEXT("two changed branches require conflict"),
+		NextStateAfterRead(ECloudReadOutcome::Success, true, true),
+		ESaveCloudSyncState::ConflictPending);
+	TestEqual(TEXT("not found permits local upload"),
+		NextStateAfterRead(ECloudReadOutcome::NotFound, true, false),
+		ESaveCloudSyncState::Uploading);
+	TestTrue(TEXT("backoff increases"), GetBackoffSeconds(3) > GetBackoffSeconds(1));
+
+	FRobotCloudSyncSnapshot Source;
+	Source.State = ESaveCloudSyncState::ConflictPending;
+	Source.LastReadOutcome = ECloudReadOutcome::Success;
+	Source.RequestId = 42;
+	Source.RetryCount = 3;
+	Source.NextRetryUnixSeconds = 12345;
+	Source.Data = {1, 2, 3};
+	Source.SecondaryData = {4, 5, 6};
+	TArray<uint8> Serialized;
+	TestTrue(TEXT("state serializes"), SerializeSnapshot(Source, Serialized));
+	FRobotCloudSyncSnapshot RoundTrip;
+	TestTrue(TEXT("state deserializes"), DeserializeSnapshot(Serialized, RoundTrip));
+	TestEqual(TEXT("request id survives"), RoundTrip.RequestId, Source.RequestId);
+	TestTrue(TEXT("primary branch survives"), AreBranchesIdentical(RoundTrip.Data, Source.Data));
+	TestTrue(TEXT("secondary branch survives"),
+		AreBranchesIdentical(RoundTrip.SecondaryData, Source.SecondaryData));
+	Serialized.Last() ^= 0xff;
+	TestFalse(TEXT("state checksum detects corruption"), DeserializeSnapshot(Serialized, RoundTrip));
 	return true;
 }
 
@@ -321,6 +369,9 @@ bool FRobotBuildingSaveValidationTest::RunTest(const FString& Parameters)
 	FBuildingDatas Group;
 	Group.Building.UniqueId = TEXT("Automation.Building.1");
 	Group.Building.ItemId = TEXT("Automation.BuildingItem");
+	Group.Building.MaxHealth = 100.0f;
+	Group.Building.CurrentHealth = 100.0f;
+	Save->ServerCreatedUnixTime = 1;
 	Save->Buildings.Add(Group);
 	TestTrue(TEXT("Valid building root is accepted"), Save->ValidateSaveData());
 

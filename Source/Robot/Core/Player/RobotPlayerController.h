@@ -45,6 +45,7 @@ struct FTreasureChestRewardReadSession
 	int32 CurrentIndex = INDEX_NONE;
 	float CurrentDurationSeconds = 0.0f;
 	float ElapsedSeconds = 0.0f;
+	bool bAuthorizationPending = false;
 	FString ContainerLockKey;
 	FTimerHandle TimerHandle;
 };

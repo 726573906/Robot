@@ -37,7 +37,8 @@ public:
 	bool Server_CommitStorageTake(UBaseStorageComponent* StorageComponent, ARobotPlayerState* Picker,
 		int32 Slot, int64 Count);
 	bool BeginRewardReadLock(UBaseStorageComponent* StorageComponent);
-	bool CompleteRewardRead(UBaseStorageComponent* StorageComponent, const FUniqueNetIdRepl& UserId);
+	void CompleteRewardRead(UBaseStorageComponent* StorageComponent, const FUniqueNetIdRepl& UserId,
+		const FRobotWriteSaveCallback& Callback);
 	void EndRewardReadLock(UBaseStorageComponent* StorageComponent);
 	void EndRewardReadLockByKey(const FString& LockKey);
 	bool IsRewardReadLocked(UBaseStorageComponent* StorageComponent) const;
@@ -67,6 +68,9 @@ public:
 private:
 	UStorageDataAsset* GetStorageDataAsset();
 	TArray<FItemData> GetItemDatas(const FUniqueNetIdRepl& UserId, const int32 ID);
+	bool UpdateBuildingStorageSnapshot(UBaseStorageComponent* StorageComponent,
+		TFunction<bool(FStorageItemDatas&)> Mutator, const FRobotWriteSaveCallback& Callback,
+		bool bAllowHeldRewardReadLock);
 
 
 protected:

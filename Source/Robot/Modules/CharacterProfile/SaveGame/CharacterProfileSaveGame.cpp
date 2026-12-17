@@ -11,8 +11,7 @@ bool UCharacterProfileSaveGame::ValidateSaveData() const
 		return Profile.OwnerId.IsEmpty() && Profile.PlayerAccountId.IsEmpty() && Profile.CharacterName.IsEmpty()
 			&& Profile.CreatedAtUnixSeconds == 0;
 	}
-	// PlayerAccountId 为空时兼容旧存档；服务器首次加载后会生成并回写。
-	if (!Profile.PlayerAccountId.IsEmpty() && !Profile.HasServerPlayerId())
+	if (!Profile.HasServerPlayerId())
 	{
 		return false;
 	}

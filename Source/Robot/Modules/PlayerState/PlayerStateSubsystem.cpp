@@ -422,25 +422,28 @@ bool UPlayerStateSubsystem::BeginRewardReadLock(UBaseStorageComponent* StorageCo
 	return true;
 }
 
-bool UPlayerStateSubsystem::CompleteRewardRead(UBaseStorageComponent* StorageComponent,
-	const FUniqueNetIdRepl& UserId)
+void UPlayerStateSubsystem::CompleteRewardRead(UBaseStorageComponent* StorageComponent,
+	const FUniqueNetIdRepl& UserId, const FRobotWriteSaveCallback& Callback)
 {
 	const FString LockKey = GetRewardReadLockKey(StorageComponent);
 	if (LockKey.IsEmpty() || !UserId.IsValid() || !RewardReadLockedStorageKeys.Contains(LockKey))
 	{
-		return false;
+		if (Callback) Callback(false);
+		return;
 	}
 	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
 	if (UserKey.IsEmpty())
 	{
-		return false;
+		if (Callback) Callback(false);
+		return;
 	}
 	const FUniqueNetIdRepl StorageSaveId = StorageComponent->Server_GetStorageSaveId();
 	UDeathDropSaveGame* SaveGame = GetSaveGame<UDeathDropSaveGame>(StorageSaveId);
 	FStorageItemDatas StorageData;
 	if (!SaveGame || !SaveGame->GetStorageData(StorageComponent->GetID(), StorageData))
 	{
-		return false;
+		if (Callback) Callback(false);
+		return;
 	}
 	const FString* ExistingKey = RewardReadAuthorizedStorageUsers.Find(LockKey);
 	const FString StoredKey = ExistingKey && !ExistingKey->IsEmpty()
@@ -448,23 +451,42 @@ bool UPlayerStateSubsystem::CompleteRewardRead(UBaseStorageComponent* StorageCom
 	if (!StoredKey.IsEmpty() && !RobotPlayerIdentity::MatchesStoredKey(StoredKey, UserId))
 	{
 		UE_LOG(LogTemp, Warning, TEXT("拒绝非首次读条玩家夺取垃圾堆领取权：Storage=%s"), *LockKey);
-		return false;
+		if (Callback) Callback(false);
+		return;
 	}
-	RewardReadAuthorizedStorageUsers.Add(LockKey, UserKey);
-	Server_UpdateBuildingStorage(StorageComponent,
+	const FString PreviousRuntimeKey = RewardReadAuthorizedStorageUsers.FindRef(LockKey);
+	const TWeakObjectPtr<UPlayerStateSubsystem> WeakThis(this);
+	if (!UpdateBuildingStorageSnapshot(StorageComponent,
 		[UserKey](FStorageItemDatas& Data)
 		{
 			Data.RewardReadAuthorizedUserKey = UserKey;
 			return true;
 		},
-		[LockKey](const bool bSaved)
+		[WeakThis, LockKey, UserKey, PreviousRuntimeKey, Callback](const bool bSaved)
 		{
-			if (!bSaved)
+			UPlayerStateSubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem)
 			{
-				UE_LOG(LogTemp, Error, TEXT("垃圾堆领取授权落盘失败，授权仅在本进程有效：Storage=%s"), *LockKey);
+				if (Callback) Callback(false);
+				return;
 			}
-		});
-	return true;
+			if (bSaved)
+			{
+				Subsystem->RewardReadAuthorizedStorageUsers.Add(LockKey, UserKey);
+			}
+			else if (PreviousRuntimeKey.IsEmpty())
+			{
+				Subsystem->RewardReadAuthorizedStorageUsers.Remove(LockKey);
+			}
+			else
+			{
+				Subsystem->RewardReadAuthorizedStorageUsers.Add(LockKey, PreviousRuntimeKey);
+			}
+			if (Callback) Callback(bSaved);
+		}, true))
+	{
+		if (Callback) Callback(false);
+	}
 }
 
 void UPlayerStateSubsystem::EndRewardReadLock(UBaseStorageComponent* StorageComponent)
@@ -929,6 +951,14 @@ bool UPlayerStateSubsystem::Server_CommitStoragePut(UBaseStorageComponent* Stora
 
 bool UPlayerStateSubsystem::Server_UpdateBuildingStorage(UBaseStorageComponent* StorageComponent,
 	TFunction<bool(FStorageItemDatas&)> Mutator, const FRobotWriteSaveCallback& Callback)
+
+{
+	return UpdateBuildingStorageSnapshot(StorageComponent, MoveTemp(Mutator), Callback, false);
+}
+
+bool UPlayerStateSubsystem::UpdateBuildingStorageSnapshot(UBaseStorageComponent* StorageComponent,
+	TFunction<bool(FStorageItemDatas&)> Mutator, const FRobotWriteSaveCallback& Callback,
+	const bool bAllowHeldRewardReadLock)
 {
 	const FUniqueNetIdRepl WorldSaveId;
 	if (!IsValid(StorageComponent) || !StorageComponent->Server_IsInitialized() || !Mutator)
@@ -941,7 +971,7 @@ bool UPlayerStateSubsystem::Server_UpdateBuildingStorage(UBaseStorageComponent* 
 	FStorageTransferJournal Pending;
 	FStorageItemDatas Original;
 	if (!SaveGame || CommittingStorageKeys.Contains(RuntimeKey)
-		|| RewardReadLockedStorageKeys.Contains(RuntimeKey)
+		|| (!bAllowHeldRewardReadLock && RewardReadLockedStorageKeys.Contains(RuntimeKey))
 		|| SaveGame->GetPendingTransfer(StorageComponent->GetID(), Pending)
 		|| !SaveGame->GetStorageData(StorageComponent->GetID(), Original)
 		|| Original.BuildingUniqueId.IsEmpty()

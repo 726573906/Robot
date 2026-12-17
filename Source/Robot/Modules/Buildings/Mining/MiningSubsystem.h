@@ -94,6 +94,8 @@ private:
 	TMap<FString, FUniqueNetIdRepl> PendingLoadPlayers;
 	/** 正在领取产物的建筑 ID。 */
 	TSet<FString> ActiveClaims;
+	/** 正在提交初始化或矿种切换状态的建筑 ID。 */
+	TSet<FString> PendingStateSaveIds;
 	/** 正在等待拆除标记首次可靠落盘的建筑 ID。 */
 	TSet<FString> PreparingRemovalIds;
 	/** 最终删除存档事务是否正在写盘。 */

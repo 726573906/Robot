@@ -25,7 +25,9 @@ bool UItemSaveGame::ValidateSaveData() const
 	}
 	for (const FString& TransactionId : AppliedStorageTransfers)
 	{
-		if (TransactionId.IsEmpty())
+		if (TransactionId.IsEmpty() || !AppliedTransactionUnixSeconds.Contains(TransactionId)
+			|| !AppliedTransactionSequences.Contains(TransactionId)
+			|| !AppliedTransactionDeltas.Contains(TransactionId))
 		{
 			return false;
 		}

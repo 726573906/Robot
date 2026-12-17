@@ -1357,6 +1357,10 @@ void ARobotPlayerController::HandleTreasureChestRewardReadStep(const int32 Reque
 	{
 		return;
 	}
+	if (Session->bAuthorizationPending)
+	{
+		return;
+	}
 	if (IsTreasureChestRewardReadOwnerDead(*Session))
 	{
 		StopTreasureChestRewardRead(RequestId, ERobotTreasureChestRewardReadState::Cancelled, true, true);
@@ -1436,30 +1440,46 @@ void ARobotPlayerController::HandleTreasureChestRewardReadStep(const int32 Reque
 void ARobotPlayerController::FinishTreasureChestRewardRead(const int32 RequestId)
 {
 	FTreasureChestRewardReadSession* Session = ActiveTreasureChestRewardReads.Find(RequestId);
-	if (!Session || Session->OwnerController.Get() != this || !Session->Picker.IsValid())
+	if (!Session || Session->OwnerController.Get() != this || !Session->Picker.IsValid()
+		|| Session->bAuthorizationPending)
 	{
 		return;
 	}
+	Session->bAuthorizationPending = true;
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(Session->TimerHandle);
+	}
 	UGameInstance* GameInstance = GetGameInstance();
-	bool bAuthorized = false;
+	const TWeakObjectPtr<ARobotPlayerController> WeakThis(this);
+	const FRobotWriteSaveCallback Completion = [WeakThis, RequestId](const bool bAuthorized)
+	{
+		if (ARobotPlayerController* Controller = WeakThis.Get();
+			Controller && Controller->ActiveTreasureChestRewardReads.Contains(RequestId))
+		{
+			Controller->StopTreasureChestRewardRead(RequestId,
+				bAuthorized ? ERobotTreasureChestRewardReadState::Finished
+				: ERobotTreasureChestRewardReadState::Failed, true, true);
+		}
+	};
 	if (Session->bGarbagePileRewardRead)
 	{
 		if (UPlayerStateSubsystem* StorageSubsystem = GameInstance
 			? GameInstance->GetSubsystem<UPlayerStateSubsystem>() : nullptr)
 		{
-			bAuthorized = StorageSubsystem->CompleteRewardRead(
-				Session->GarbagePileStorage.Get(), Session->Picker->GetUniqueId());
+			StorageSubsystem->CompleteRewardRead(
+				Session->GarbagePileStorage.Get(), Session->Picker->GetUniqueId(), Completion);
+			return;
 		}
 	}
 	else if (UTreasureChestSubsystem* ChestSubsystem = GameInstance
 		? GameInstance->GetSubsystem<UTreasureChestSubsystem>() : nullptr)
 	{
-		bAuthorized = ChestSubsystem->CompleteRewardRead(
-			Session->ContainerLockKey, Session->Picker->GetUniqueId());
+		ChestSubsystem->CompleteRewardRead(
+			Session->ContainerLockKey, Session->Picker->GetUniqueId(), Completion);
+		return;
 	}
-	StopTreasureChestRewardRead(RequestId,
-		bAuthorized ? ERobotTreasureChestRewardReadState::Finished
-		: ERobotTreasureChestRewardReadState::Failed, true, true);
+	Completion(false);
 }
 
 void ARobotPlayerController::StopTreasureChestRewardRead(const int32 RequestId,

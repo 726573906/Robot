@@ -562,7 +562,7 @@ void UTimeSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 		{
 			Init(WorldSaveId);
 			LastAutoSavePlatformSeconds = FPlatformTime::Seconds();
-			// 启动后尽快保存旧存档升级出的天气种子、当天天气和次日预报。
+			// 启动后尽快保存初始化出的天气种子、当天天气和次日预报。
 			NextAutoSaveAttemptPlatformSeconds = 0.0;
 			if (bAutoStartOnServer)
 			{

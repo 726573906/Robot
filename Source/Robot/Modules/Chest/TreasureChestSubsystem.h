@@ -36,7 +36,8 @@ public:
 	bool Server_OpenChest(UTreasureChestComponent* TreasureChest, ARobotPlayerState* Picker,
 		const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
 	bool BeginRewardReadLock(const FString& ChestId);
-	bool CompleteRewardRead(const FString& ChestId, const FUniqueNetIdRepl& UserId);
+	void CompleteRewardRead(const FString& ChestId, const FUniqueNetIdRepl& UserId,
+		const FRobotWriteSaveCallback& Callback);
 	void EndRewardReadLock(const FString& ChestId);
 	bool IsRewardReadLocked(const FString& ChestId) const;
 	float GetRewardReadSecondsByItemId(const FString& ItemId);
@@ -58,6 +59,7 @@ private:
 	void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
 
 	void InitializeChest(UTreasureChestComponent* TreasureChest);
+	void PersistInitialChest(UTreasureChestComponent* TreasureChest, const FTreasureChestData& ChestData);
 	void InitializeRegisteredChests();
 	void FinishTransfer(UTreasureChestComponent* TreasureChest, const FTreasureChestTransferJournal& Journal);
 	void RecoverPendingTransfers();

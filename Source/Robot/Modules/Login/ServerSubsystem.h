@@ -25,6 +25,16 @@ struct FRobotPlayerLifecycleRecord
 	bool bLoadSucceeded = true;
 	bool bSaveSucceeded = true;
 	bool bQuitRequested = false;
+	int64 Generation = 0;
+};
+
+/** 异步存档回调携带的玩家生命周期代号；防止超时释放后旧回调命中新会话。 */
+struct FRobotPlayerLifecycleContext
+{
+	FString UserKey;
+	int64 Generation = 0;
+
+	bool IsValid() const { return !UserKey.IsEmpty() && Generation > 0; }
 };
 
 /**
@@ -71,6 +81,11 @@ public:
 	bool IsPlayerActive(const FUniqueNetIdRepl& UserId) const;
 	bool IsPlayerReady(const FUniqueNetIdRepl& UserId) const;
 	ERobotPlayerLifecycleState GetPlayerLifecycleState(const FUniqueNetIdRepl& UserId) const;
+	/** 捕获当前广播或指定玩家的生命周期代号，供异步存档回调恢复。 */
+	FRobotPlayerLifecycleContext CaptureLifecycleContext(const FUniqueNetIdRepl& UserId) const;
+	/** 在指定生命周期上下文中同步执行回调；CompletePlayerLoad/Save 会校验该代号。 */
+	void ExecuteInLifecycleContext(const FRobotPlayerLifecycleContext& Context,
+		TFunction<void()> Callback);
 	/** 将服务器生成的玩家身份绑定到当前已认证的平台身份。 */
 	bool RegisterPlayerAccountId(const FUniqueNetIdRepl& PlatformUserId, const FString& PlayerAccountId);
 	/** 只允许服务器从已认证的平台身份查询玩家身份。 */
@@ -92,4 +107,6 @@ private:
 	TMap<FString, FTimerHandle> LifecycleTimeouts;
 	float LoadTimeoutSeconds = 30.0f;
 	float SaveTimeoutSeconds = 15.0f;
+	int64 NextLifecycleGeneration = 1;
+	FRobotPlayerLifecycleContext ActiveLifecycleContext;
 };

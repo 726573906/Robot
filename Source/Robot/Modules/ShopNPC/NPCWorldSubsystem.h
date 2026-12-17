@@ -36,6 +36,7 @@ private:
 	void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
 
 	TMap<FString, TWeakObjectPtr<UNPCWorldStateComponent>> RegisteredNPCs;
+	TSet<FString> SavingNPCIds;
 	TMap<FString, FUniqueNetIdRepl> PendingLoadPlayers;
 	bool bWorldLoadInProgress = false;
 	bool bWorldSaveReady = false;

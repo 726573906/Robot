@@ -287,6 +287,10 @@ void UTreasureChestSubsystem::InitializeChest(UTreasureChestComponent* TreasureC
 		return;
 	}
 	const FString& ChestId = TreasureChest->GetTreasureChestId();
+	if (ChestId.IsEmpty() || CommittingChestIds.Contains(ChestId))
+	{
+		return;
+	}
 	const FUniqueNetIdRepl WorldSaveId;
 	FTreasureChestData ChestData;
 	if (GetChestData(ChestId, ChestData))
@@ -294,28 +298,65 @@ void UTreasureChestSubsystem::InitializeChest(UTreasureChestComponent* TreasureC
 		TreasureChest->Server_Init(ChestData);
 		return;
 	}
-	if (TreasureChest->Server_ConsumeInitialData(ChestData))
+	if (!TreasureChest->Server_ConsumeInitialData(ChestData))
 	{
-		ChestData.UniqueId = ChestId;
-		ChestData.bDepleted = ChestData.ItemDatas.IsEmpty();
-		if (UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
-		{
-			SaveGame->SetChestData(ChestData);
-			TreasureChest->Server_Init(ChestData);
-			Server_SaveSaveGame(WorldSaveId, SaveGame, FRobotWriteSaveCallback());
-		}
+		ChestData.bDepleted = false;
+		GetTreasureRandomItems(TreasureChest, ChestData.ItemDatas);
+	}
+	ChestData.UniqueId = ChestId;
+	ChestData.bDepleted = ChestData.ItemDatas.IsEmpty();
+	PersistInitialChest(TreasureChest, ChestData);
+}
+
+void UTreasureChestSubsystem::PersistInitialChest(UTreasureChestComponent* TreasureChest,
+	const FTreasureChestData& ChestData)
+{
+	const FUniqueNetIdRepl WorldSaveId;
+	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
+	if (!SaveGame || !IsValid(TreasureChest) || ChestData.UniqueId.IsEmpty())
+	{
 		return;
 	}
-
-	ChestData.UniqueId = ChestId;
-	ChestData.bDepleted = false;
-	GetTreasureRandomItems(TreasureChest, ChestData.ItemDatas);
-	if (UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
+	SaveGame->SetChestData(ChestData);
+	CommittingChestIds.Add(ChestData.UniqueId);
+	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+	const TWeakObjectPtr<UTreasureChestComponent> WeakChest(TreasureChest);
+	Server_SaveSaveGame(WorldSaveId, SaveGame,
+		[WeakThis, WeakChest, ChestData](const bool bSaved)
 	{
-		SaveGame->SetChestData(ChestData);
-		TreasureChest->Server_Init(ChestData);
-		Server_SaveSaveGame(WorldSaveId, SaveGame, FRobotWriteSaveCallback());
-	}
+		UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+		if (!Subsystem) return;
+		if (bSaved)
+		{
+			Subsystem->CommittingChestIds.Remove(ChestData.UniqueId);
+			if (UTreasureChestComponent* CurrentChest = WeakChest.Get())
+		{
+				CurrentChest->Server_Init(ChestData);
+			}
+			return;
+		}
+		if (!WeakChest.IsValid())
+		{
+			// Actor 已销毁时不再保留未落盘的幽灵宝箱，也不能永久占用提交锁。
+			if (UTreasureChestSaveGame* CurrentSave =
+				Subsystem->GetSaveGame<UTreasureChestSaveGame>(FUniqueNetIdRepl()))
+			{
+				CurrentSave->RemoveChestData(ChestData.UniqueId);
+			}
+			Subsystem->CommittingChestIds.Remove(ChestData.UniqueId);
+			return;
+		}
+		// 保留同一份已随机/配置好的初始数据并延迟重试，禁止失败后重新随机。
+		if (UWorld* World = Subsystem->GetWorld())
+		{
+			FTimerHandle RetryHandle;
+			World->GetTimerManager().SetTimer(RetryHandle,
+				FTimerDelegate::CreateWeakLambda(Subsystem, [Subsystem, WeakChest, ChestData]()
+				{
+					if (WeakChest.IsValid()) Subsystem->PersistInitialChest(WeakChest.Get(), ChestData);
+				}), 1.0f, false);
+		}
+	});
 }
 
 bool UTreasureChestSubsystem::BeginRewardReadLock(const FString& ChestId)
@@ -344,23 +385,27 @@ bool UTreasureChestSubsystem::BeginRewardReadLock(const FString& ChestId)
 	return true;
 }
 
-bool UTreasureChestSubsystem::CompleteRewardRead(const FString& ChestId, const FUniqueNetIdRepl& UserId)
+void UTreasureChestSubsystem::CompleteRewardRead(const FString& ChestId, const FUniqueNetIdRepl& UserId,
+	const FRobotWriteSaveCallback& Callback)
 {
 	if (ChestId.IsEmpty() || !UserId.IsValid() || !RewardReadLockedChestIds.Contains(ChestId))
 	{
-		return false;
+		if (Callback) Callback(false);
+		return;
 	}
 	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
 	if (UserKey.IsEmpty())
 	{
-		return false;
+		if (Callback) Callback(false);
+		return;
 	}
 	const FUniqueNetIdRepl WorldSaveId;
 	UTreasureChestSaveGame* SaveGame = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId);
 	FTreasureChestData ChestData;
 	if (!SaveGame || !SaveGame->GetChestData(ChestId, ChestData))
 	{
-		return false;
+		if (Callback) Callback(false);
+		return;
 	}
 	const FString* ExistingKey = RewardReadAuthorizedUsers.Find(ChestId);
 	const FString StoredKey = ExistingKey && !ExistingKey->IsEmpty()
@@ -368,19 +413,43 @@ bool UTreasureChestSubsystem::CompleteRewardRead(const FString& ChestId, const F
 	if (!StoredKey.IsEmpty() && !RobotPlayerIdentity::MatchesStoredKey(StoredKey, UserId))
 	{
 		UE_LOG(LogTemp, Warning, TEXT("拒绝非首次读条玩家夺取宝箱领取权：Chest=%s"), *ChestId);
-		return false;
+		if (Callback) Callback(false);
+		return;
 	}
-	RewardReadAuthorizedUsers.Add(ChestId, UserKey);
+	const FString PreviousStoredKey = ChestData.RewardReadAuthorizedUserKey;
+	const FString PreviousRuntimeKey = RewardReadAuthorizedUsers.FindRef(ChestId);
 	ChestData.RewardReadAuthorizedUserKey = UserKey;
 	SaveGame->SetChestData(ChestData);
-	Server_SaveSaveGame(WorldSaveId, SaveGame, [ChestId](const bool bSaved)
+	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+	Server_SaveSaveGame(WorldSaveId, SaveGame,
+		[WeakThis, ChestId, UserKey, PreviousStoredKey, PreviousRuntimeKey, Callback](const bool bSaved)
 	{
-		if (!bSaved)
+		UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+		if (!Subsystem)
 		{
-			UE_LOG(LogTemp, Error, TEXT("宝箱领取授权落盘失败，授权仅在本进程有效：Chest=%s"), *ChestId);
+			if (Callback) Callback(false);
+			return;
 		}
+		if (bSaved)
+		{
+			Subsystem->RewardReadAuthorizedUsers.Add(ChestId, UserKey);
+			if (Callback) Callback(true);
+			return;
+		}
+		if (UTreasureChestSaveGame* CurrentSave =
+			Subsystem->GetSaveGame<UTreasureChestSaveGame>(FUniqueNetIdRepl()))
+		{
+			FTreasureChestData CurrentData;
+			if (CurrentSave->GetChestData(ChestId, CurrentData))
+			{
+				CurrentData.RewardReadAuthorizedUserKey = PreviousStoredKey;
+				CurrentSave->SetChestData(CurrentData);
+			}
+		}
+		if (PreviousRuntimeKey.IsEmpty()) Subsystem->RewardReadAuthorizedUsers.Remove(ChestId);
+		else Subsystem->RewardReadAuthorizedUsers.Add(ChestId, PreviousRuntimeKey);
+		if (Callback) Callback(false);
 	});
-	return true;
 }
 
 void UTreasureChestSubsystem::EndRewardReadLock(const FString& ChestId)
@@ -412,11 +481,41 @@ bool UTreasureChestSubsystem::Server_RemoveChest(const FString& UniqueId)
 	{
 		return false;
 	}
+	FTreasureChestData RemovedData;
+	if (!SaveGame->GetChestData(UniqueId, RemovedData))
+	{
+		return false;
+	}
+	const TWeakObjectPtr<UTreasureChestComponent> RemovedComponent = RegisteredChests.FindRef(UniqueId);
+	const FString PreviousAuthorizedUser = RewardReadAuthorizedUsers.FindRef(UniqueId);
 	RegisteredChests.Remove(UniqueId);
 	RewardReadAuthorizedUsers.Remove(UniqueId);
 	SaveGame->RemoveChestData(UniqueId);
 	bWorldDirty = true;
-	ServerSaveGame(WorldSaveId);
+	CommittingChestIds.Add(UniqueId);
+	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
+	Server_SaveSaveGame(WorldSaveId, SaveGame,
+		[WeakThis, RemovedComponent, UniqueId, RemovedData, PreviousAuthorizedUser](const bool bSaved)
+	{
+		UTreasureChestSubsystem* Subsystem = WeakThis.Get();
+		if (!Subsystem) return;
+		Subsystem->CommittingChestIds.Remove(UniqueId);
+		if (bSaved) return;
+		if (UTreasureChestSaveGame* CurrentSave =
+			Subsystem->GetSaveGame<UTreasureChestSaveGame>(FUniqueNetIdRepl()))
+		{
+			CurrentSave->SetChestData(RemovedData);
+		}
+		if (RemovedComponent.IsValid())
+		{
+			Subsystem->RegisteredChests.Add(UniqueId, RemovedComponent);
+			RemovedComponent->Server_Init(RemovedData);
+		}
+		if (!PreviousAuthorizedUser.IsEmpty())
+		{
+			Subsystem->RewardReadAuthorizedUsers.Add(UniqueId, PreviousAuthorizedUser);
+		}
+	});
 	return true;
 }
 

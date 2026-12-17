@@ -262,19 +262,6 @@ public:
 		{
 			return LastAppliedTransactionSequence > *Sequence;
 		}
-		// 兼容旧存档：没有序号时无法区分同秒事务，只要还存在其他回执就保守判定为可能有更新事务。
-		const int64* Timestamp = AppliedTransactionUnixSeconds.Find(TransferId);
-		if (!Timestamp)
-		{
-			return false;
-		}
-		for (const TPair<FString, int64>& Pair : AppliedTransactionUnixSeconds)
-		{
-			if (Pair.Key != TransferId && Pair.Value >= *Timestamp)
-			{
-				return true;
-			}
-		}
 		return false;
 	}
 

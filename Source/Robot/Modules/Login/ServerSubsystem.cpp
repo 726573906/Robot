@@ -7,6 +7,7 @@
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
 #include "Robot/Core/Player/RobotPlayerIdentity.h"
+#include "Robot/Core/SaveGame/SaveGameSubsystem.h"
 #include "TimerManager.h"
 
 void UServerSubsystem::Deinitialize()
@@ -54,10 +55,18 @@ bool UServerSubsystem::StartGame(const FUniqueNetIdRepl& UserId)
 	}
 	FRobotPlayerLifecycleRecord& Record = PlayerLifecycles.Add(UserKey);
 	Record.UserId = UserId;
+	Record.Generation = NextLifecycleGeneration++;
+	if (NextLifecycleGeneration <= 0)
+	{
+		NextLifecycleGeneration = 1;
+	}
 	Record.State = ERobotPlayerLifecycleState::Loading;
 	Record.PendingLoadParticipants = SaveParticipants;
 	ArmLifecycleTimeout(UserKey, LoadTimeoutSeconds);
+	const FRobotPlayerLifecycleContext PreviousContext = ActiveLifecycleContext;
+	ActiveLifecycleContext = {UserKey, Record.Generation};
 	OnServerStartGame.Broadcast(UserId);
+	ActiveLifecycleContext = PreviousContext;
 
 	if (FRobotPlayerLifecycleRecord* CurrentRecord = PlayerLifecycles.Find(UserKey))
 	{
@@ -183,7 +192,9 @@ void UServerSubsystem::CompletePlayerLoad(const FUniqueNetIdRepl& UserId, const 
 	}
 	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
 	FRobotPlayerLifecycleRecord* Record = PlayerLifecycles.Find(UserKey);
-	if (!Record || Record->State != ERobotPlayerLifecycleState::Loading
+	if (!Record || (ActiveLifecycleContext.IsValid() && ActiveLifecycleContext.UserKey == UserKey
+		&& ActiveLifecycleContext.Generation != Record->Generation)
+		|| Record->State != ERobotPlayerLifecycleState::Loading
 		|| Record->PendingLoadParticipants.Remove(ParticipantName) == 0)
 	{
 		return;
@@ -203,6 +214,14 @@ void UServerSubsystem::CompletePlayerLoad(const FUniqueNetIdRepl& UserId, const 
 		FailPlayerLoading(UserKey, FText::FromString(TEXT("玩家数据加载失败，请重新连接。")));
 		return;
 	}
+	const FString BoundAccountId = GetPlayerAccountId(UserId);
+	if (!RobotPlayerIdentity::IsValidServerPlayerId(BoundAccountId)
+		|| !USaveGameSubsystem::ValidateAllLoadedPlayerIdentities(GetGameInstance(), UserId, BoundAccountId))
+	{
+		FailPlayerLoading(UserKey,
+			FText::FromString(TEXT("玩家存档永久身份校验失败，请联系管理员处理冲突存档。")));
+		return;
+	}
 	Record->State = ERobotPlayerLifecycleState::Ready;
 	ClearLifecycleTimeout(UserKey);
 	OnServerPlayerReady.Broadcast(UserId, Record->bLoadSucceeded);
@@ -219,7 +238,10 @@ void UServerSubsystem::BeginSaving(const FString& UserKey)
 	Record->PendingSaveParticipants = SaveParticipants;
 	ArmLifecycleTimeout(UserKey, SaveTimeoutSeconds);
 	const FUniqueNetIdRepl UserId = Record->UserId;
+	const FRobotPlayerLifecycleContext PreviousContext = ActiveLifecycleContext;
+	ActiveLifecycleContext = {UserKey, Record->Generation};
 	OnServerQuitGame.Broadcast(UserId);
+	ActiveLifecycleContext = PreviousContext;
 
 	if (FRobotPlayerLifecycleRecord* CurrentRecord = PlayerLifecycles.Find(UserKey))
 	{
@@ -241,7 +263,9 @@ void UServerSubsystem::CompletePlayerSave(const FUniqueNetIdRepl& UserId, const 
 	}
 	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
 	FRobotPlayerLifecycleRecord* Record = PlayerLifecycles.Find(UserKey);
-	if (!Record || (Record->State != ERobotPlayerLifecycleState::Saving
+	if (!Record || (ActiveLifecycleContext.IsValid() && ActiveLifecycleContext.UserKey == UserKey
+		&& ActiveLifecycleContext.Generation != Record->Generation)
+		|| (Record->State != ERobotPlayerLifecycleState::Saving
 		&& Record->State != ERobotPlayerLifecycleState::SaveTimedOut)
 		|| Record->PendingSaveParticipants.Remove(ParticipantName) == 0)
 	{
@@ -255,6 +279,37 @@ void UServerSubsystem::CompletePlayerSave(const FUniqueNetIdRepl& UserId, const 
 		PlayerLifecycles.Remove(UserKey);
 		OnServerPlayerOffline.Broadcast(UserId, bSaveSucceeded);
 	}
+}
+
+FRobotPlayerLifecycleContext UServerSubsystem::CaptureLifecycleContext(const FUniqueNetIdRepl& UserId) const
+{
+	if (!UserId.IsValid())
+	{
+		return ActiveLifecycleContext;
+	}
+	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
+	if (ActiveLifecycleContext.IsValid() && ActiveLifecycleContext.UserKey == UserKey)
+	{
+		return ActiveLifecycleContext;
+	}
+	if (const FRobotPlayerLifecycleRecord* Record = PlayerLifecycles.Find(UserKey))
+	{
+		return {UserKey, Record->Generation};
+	}
+	return FRobotPlayerLifecycleContext();
+}
+
+void UServerSubsystem::ExecuteInLifecycleContext(const FRobotPlayerLifecycleContext& Context,
+	TFunction<void()> Callback)
+{
+	if (!Callback)
+	{
+		return;
+	}
+	const FRobotPlayerLifecycleContext PreviousContext = ActiveLifecycleContext;
+	ActiveLifecycleContext = Context;
+	Callback();
+	ActiveLifecycleContext = PreviousContext;
 }
 
 bool UServerSubsystem::Server_ReleaseTimedOutSaveLock(const FString& PlayerAccountId)
@@ -278,8 +333,15 @@ bool UServerSubsystem::Server_ReleaseTimedOutSaveLock(const FString& PlayerAccou
 	{
 		return false;
 	}
+	if (USaveGameSubsystem::HasAnyPendingWritesForUser(GetGameInstance(), Record->UserId))
+	{
+		UE_LOG(LogTemp, Error, TEXT("拒绝解除保存超时锁：该玩家仍有存档写入未结束。PlayerAccountId=%s"),
+			*PlayerAccountId);
+		return false;
+	}
 	UE_LOG(LogTemp, Warning, TEXT("运维显式解除保存超时登录锁；必须确认旧写入已停止。PlayerAccountId=%s"), *PlayerAccountId);
 	const FUniqueNetIdRepl PlatformUserId = Record->UserId;
+	USaveGameSubsystem::InvalidateCachedPlayerSaves(GetGameInstance(), PlatformUserId);
 	PlayerLifecycles.Remove(UserKey);
 	OnServerPlayerOffline.Broadcast(PlatformUserId, false);
 	return true;
@@ -327,7 +389,26 @@ void UServerSubsystem::HandleLifecycleTimeout(const FString& UserKey)
 	const FUniqueNetIdRepl UserId = Record->UserId;
 	if (Record->State == ERobotPlayerLifecycleState::Loading)
 	{
-		FailPlayerLoading(UserKey, FText::FromString(TEXT("玩家数据加载超时，请重新连接。")));
+		TArray<FString> PendingNames;
+		for (const FName Participant : Record->PendingLoadParticipants)
+		{
+			PendingNames.Add(Participant.ToString());
+		}
+		// 可玩性优先：存档门面自身的读失败已经会创建同类型新档；若某参与者仍未回调，
+		// 不能永久阻断玩家。将生命周期放行并通过 bLoadSucceeded=false 告知上层禁用未就绪功能。
+		UE_LOG(LogTemp, Error, TEXT("玩家存档参与者加载超时，已放行玩家并隔离迟到回调。UserId=%s Pending=%s"),
+			*UserKey, *FString::Join(PendingNames, TEXT(",")));
+		Record->PendingLoadParticipants.Empty();
+		Record->bLoadSucceeded = false;
+		if (Record->bQuitRequested)
+		{
+			// 玩家在加载期间已经掉线：超时只能结束加载等待，随后必须进入保存/下线流程。
+			// 若仅改为 Ready，生命周期记录会永久占用该身份，导致后续重连被判定为重复登录。
+			BeginSaving(UserKey);
+			return;
+		}
+		Record->State = ERobotPlayerLifecycleState::Ready;
+		OnServerPlayerReady.Broadcast(UserId, false);
 		return;
 	}
 	if (Record->State == ERobotPlayerLifecycleState::Saving)
@@ -337,12 +418,13 @@ void UServerSubsystem::HandleLifecycleTimeout(const FString& UserKey)
 		{
 			PendingNames.Add(Participant.ToString());
 		}
-		// 超时后保留记录会永久拒绝该账号登录，且没有任何 C++ 兜底解锁路径。
-		// 直接结束此次离线流程并释放登录锁；迟到的参与者回调因记录不存在会被忽略。
+		// 可玩性优先：超时写入仍由存档协调层在后台重试，但玩家生命周期不能永久锁死。
+		// 迟到的参与者回调会因旧记录已移除而被忽略；修订号和新档重建逻辑负责收敛磁盘状态。
 		UE_LOG(LogTemp, Error,
-			TEXT("玩家存档保存超时，已解除登录锁并结束离线流程。UserId=%s Pending=%s"),
+			TEXT("玩家存档保存超时，已释放生命周期锁并保留后台写入。UserId=%s Pending=%s"),
 			*UserKey, *FString::Join(PendingNames, TEXT(",")));
 		OnServerSaveTimedOut.Broadcast(UserId);
+		USaveGameSubsystem::InvalidateCachedPlayerSaves(GetGameInstance(), UserId);
 		PlayerLifecycles.Remove(UserKey);
 		OnServerPlayerOffline.Broadcast(UserId, false);
 	}

@@ -21,6 +21,7 @@ void UNPCWorldSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 void UNPCWorldSubsystem::Deinitialize()
 {
 	RegisteredNPCs.Empty();
+	SavingNPCIds.Empty();
 	PendingLoadPlayers.Empty();
 	bWorldLoadInProgress = false;
 	bWorldSaveReady = false;
@@ -89,16 +90,45 @@ void UNPCWorldSubsystem::UnregisterNPC(UNPCWorldStateComponent* Component)
 bool UNPCWorldSubsystem::SaveNPCState(UNPCWorldStateComponent* Component)
 {
 	UNPCWorldSaveGame* SaveGame = GetSaveGame<UNPCWorldSaveGame>(FUniqueNetIdRepl());
+	const FString NPCId = Component ? Component->GetNPCInstanceId() : FString();
 	if (!bWorldSaveReady || !SaveGame || !Component || !Component->GetOwner()
-		|| Component->GetNPCInstanceId().IsEmpty())
+		|| NPCId.IsEmpty() || SavingNPCIds.Contains(NPCId))
 	{
 		return false;
 	}
-	FNPCWorldSaveData& Data = SaveGame->NPCStates.FindOrAdd(Component->GetNPCInstanceId());
+	FNPCWorldSaveData PreviousData;
+	const bool bHadPreviousData = SaveGame->NPCStates.RemoveAndCopyValue(NPCId, PreviousData);
+	FNPCWorldSaveData& Data = SaveGame->NPCStates.Add(NPCId);
 	Data.Transform = Component->GetOwner()->GetActorTransform();
 	Data.bActive = Component->IsNPCActive();
 	bWorldDirty = true;
-	ServerSaveGame(FUniqueNetIdRepl());
+	SavingNPCIds.Add(NPCId);
+	const TWeakObjectPtr<UNPCWorldSubsystem> WeakThis(this);
+	const TWeakObjectPtr<UNPCWorldStateComponent> WeakComponent(Component);
+	Server_SaveSaveGame(FUniqueNetIdRepl(), SaveGame,
+		[WeakThis, WeakComponent, NPCId, bHadPreviousData, PreviousData](const bool bSaved)
+	{
+		UNPCWorldSubsystem* Subsystem = WeakThis.Get();
+		if (!Subsystem) return;
+		Subsystem->SavingNPCIds.Remove(NPCId);
+		if (bSaved)
+		{
+			return;
+		}
+		if (UNPCWorldSaveGame* CurrentSave =
+			Subsystem->GetSaveGame<UNPCWorldSaveGame>(FUniqueNetIdRepl()))
+		{
+			if (bHadPreviousData) CurrentSave->NPCStates.Add(NPCId, PreviousData);
+			else CurrentSave->NPCStates.Remove(NPCId);
+		}
+		if (bHadPreviousData)
+		{
+			if (UNPCWorldStateComponent* CurrentComponent = WeakComponent.Get())
+			{
+				CurrentComponent->Server_ApplySavedState(PreviousData.Transform, PreviousData.bActive);
+			}
+		}
+	});
 	return true;
 }
 

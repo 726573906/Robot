@@ -220,8 +220,7 @@ void UBuildingManagerSubsystem::Init(const FUniqueNetIdRepl& UserId)
 		}
 		else
 		{
-			// 旧存档没有世界逻辑时钟。保留 Initialize 时记录的本次服务器创建 UTC，
-			// 首次落盘后即切换为只累计在线运行时间。
+			// 全新世界使用 Initialize 时记录的服务器创建 UTC，并从零累计在线运行时间。
 			AccumulatedServerRunSeconds = 0;
 			MarkWorldDirty();
 		}

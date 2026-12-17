@@ -49,6 +49,7 @@ void UMiningSubsystem::Deinitialize()
 	PendingComponents.Reset();
 	PendingLoadPlayers.Reset();
 	ActiveClaims.Reset();
+	PendingStateSaveIds.Reset();
 	PreparingRemovalIds.Reset();
 	bRemovalFinalizationInFlight = false;
 	bWorldRemovalReconciled = false;
@@ -162,7 +163,7 @@ void UMiningSubsystem::RegisterMiningComponent(UMiningBuildingComponent* Compone
 		return;
 	}
 	UMiningSaveGame* SaveGame = GetSaveGame<UMiningSaveGame>(FUniqueNetIdRepl());
-	if (!bWorldSaveReady || !SaveGame)
+	if (!bWorldSaveReady || !SaveGame || PendingStateSaveIds.Contains(BuildingId))
 	{
 		PendingComponents.Add(Component);
 		return;
@@ -215,8 +216,45 @@ void UMiningSubsystem::RegisterMiningComponent(UMiningBuildingComponent* Compone
 		NewState.MineralType = DefaultRule->MineralType;
 		NewState.LastUpdateUnixSeconds = GetMiningNow(GetGameInstance());
 		NewState.Durability = FMath::Clamp(ItemValue, 0, FMath::Max(1, Component->MaxDurability));
-		State = &SaveGame->Buildings.Add(BuildingId, NewState);
-		Server_SaveSaveGame(FUniqueNetIdRepl(), SaveGame, FRobotWriteSaveCallback());
+		SaveGame->Buildings.Add(BuildingId, NewState);
+		PendingStateSaveIds.Add(BuildingId);
+		const TWeakObjectPtr<UMiningSubsystem> WeakThis(this);
+		const TWeakObjectPtr<UMiningBuildingComponent> WeakComponent(Component);
+		Server_SaveSaveGame(FUniqueNetIdRepl(), SaveGame,
+			[WeakThis, WeakComponent, BuildingId](const bool bSaved)
+		{
+			UMiningSubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem) return;
+			Subsystem->PendingStateSaveIds.Remove(BuildingId);
+			UMiningSaveGame* CurrentSave = Subsystem->GetSaveGame<UMiningSaveGame>(FUniqueNetIdRepl());
+			if (!bSaved || !CurrentSave)
+			{
+				if (CurrentSave) CurrentSave->Buildings.Remove(BuildingId);
+				Subsystem->RegisteredComponents.Remove(BuildingId);
+				if (WeakComponent.IsValid())
+				{
+					Subsystem->PendingComponents.Add(WeakComponent);
+					if (UWorld* World = Subsystem->GetWorld())
+					{
+						FTimerHandle RetryHandle;
+						World->GetTimerManager().SetTimer(RetryHandle,
+							FTimerDelegate::CreateWeakLambda(Subsystem,
+								[Subsystem]() { Subsystem->RegisterPendingComponents(); }), 1.0f, false);
+					}
+				}
+				return;
+			}
+			const FMiningBuildingState* PersistedState = CurrentSave->Buildings.Find(BuildingId);
+			UMiningBuildingComponent* CurrentComponent = WeakComponent.Get();
+			if (!PersistedState || !CurrentComponent) return;
+			if (UBuildingManagerSubsystem* Manager = Subsystem->GetGameInstance()
+				? Subsystem->GetGameInstance()->GetSubsystem<UBuildingManagerSubsystem>() : nullptr)
+			{
+				Manager->SetBuildingItemValue(BuildingId, PersistedState->Durability);
+			}
+			CurrentComponent->Server_ApplyState(*PersistedState);
+		});
+		return;
 	}
 	if (Component->FindRule(State->MineralType))
 	{
@@ -499,7 +537,8 @@ bool UMiningSubsystem::CanDismantleMiningBuilding(const UMiningBuildingComponent
 {
 	const FString BuildingId = GetMiningBuildingId(Component);
 	const UMiningSaveGame* SaveGame = const_cast<UMiningSubsystem*>(this)->GetSaveGame<UMiningSaveGame>(FUniqueNetIdRepl());
-	if (!Component || BuildingId.IsEmpty() || !SaveGame || ActiveClaims.Contains(BuildingId) || SaveGame->PendingRemovalBuildingIds.Contains(BuildingId))
+	if (!Component || BuildingId.IsEmpty() || !SaveGame || ActiveClaims.Contains(BuildingId)
+		|| PendingStateSaveIds.Contains(BuildingId) || SaveGame->PendingRemovalBuildingIds.Contains(BuildingId))
 	{
 		return false;
 	}
@@ -513,16 +552,36 @@ bool UMiningSubsystem::Server_SelectMineral(UMiningBuildingComponent* Component,
 	UMiningSaveGame* SaveGame = GetSaveGame<UMiningSaveGame>(FUniqueNetIdRepl());
 	FMiningBuildingState* State = SaveGame ? SaveGame->Buildings.Find(BuildingId) : nullptr;
 	if (!Component || !State || !Component->FindRule(MineralType) || ActiveClaims.Contains(BuildingId)
+		|| PendingStateSaveIds.Contains(BuildingId)
 		|| HasPendingClaimForBuilding(SaveGame, BuildingId) || SaveGame->PendingRemovalBuildingIds.Contains(BuildingId))
 	{
 		return false;
 	}
 	RefreshAccruedOutput(Component, *State);
 	if (State->PendingOutputCount > 0) return false;
+	const FMiningBuildingState PreviousState = *State;
 	State->MineralType = MineralType;
 	State->LastUpdateUnixSeconds = GetMiningNow(GetGameInstance());
 	Component->Server_ApplyState(*State);
-	Server_SaveSaveGame(FUniqueNetIdRepl(), SaveGame, FRobotWriteSaveCallback());
+	PendingStateSaveIds.Add(BuildingId);
+	const TWeakObjectPtr<UMiningSubsystem> WeakThis(this);
+	const TWeakObjectPtr<UMiningBuildingComponent> WeakComponent(Component);
+	Server_SaveSaveGame(FUniqueNetIdRepl(), SaveGame,
+		[WeakThis, WeakComponent, BuildingId, PreviousState](const bool bSaved)
+	{
+		UMiningSubsystem* Subsystem = WeakThis.Get();
+		if (!Subsystem) return;
+		Subsystem->PendingStateSaveIds.Remove(BuildingId);
+		if (bSaved) return;
+		if (UMiningSaveGame* CurrentSave = Subsystem->GetSaveGame<UMiningSaveGame>(FUniqueNetIdRepl()))
+		{
+			CurrentSave->Buildings.Add(BuildingId, PreviousState);
+		}
+		if (UMiningBuildingComponent* CurrentComponent = WeakComponent.Get())
+		{
+			CurrentComponent->Server_ApplyState(PreviousState);
+		}
+	});
 	return true;
 }
 
@@ -537,6 +596,7 @@ void UMiningSubsystem::Server_ClaimMinerals(ARobotPlayerState* PlayerState, UMin
 	if (!PlayerState || !PlayerState->CanPerformGameplayActions() || !UserId.IsValid()
 		|| !Component || !Component->Server_IsWithinAccessRange(PlayerState->GetPawn())
 		|| InventorySlot < 0 || !State || !Rule || !InventorySubsystem || ActiveClaims.Contains(BuildingId)
+		|| PendingStateSaveIds.Contains(BuildingId)
 		|| HasPendingClaimForBuilding(SaveGame, BuildingId) || SaveGame->PendingRemovalBuildingIds.Contains(BuildingId))
 	{
 		if (Callback) Callback(false, State ? State->MineralType : NAME_None, 0);

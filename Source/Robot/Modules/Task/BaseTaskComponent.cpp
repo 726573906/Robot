@@ -1275,6 +1275,22 @@ void UTaskSubsystem::EnsureWorldTasksLoaded()
 			{
 				ApplyWorldTaskProgressToPlayers(Pair.Key, Pair.Value);
 			}
+			// 世界任务档可能晚于玩家档完成。只对已经通过全部加载屏障的玩家恢复，
+			// 避免背包尚未准备时误回滚，同时保证首次登录不会永久漏掉净化事务。
+			UServerSubsystem* Server = GetGameInstance()
+				? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr;
+			if (Server && GetWorld() && GetWorld()->GetGameState())
+			{
+				for (APlayerState* Candidate : GetWorld()->GetGameState()->PlayerArray)
+				{
+					if (const ARobotPlayerState* State = Cast<ARobotPlayerState>(Candidate);
+						State && State->GetUniqueId().IsValid()
+						&& Server->IsPlayerReady(State->GetUniqueId()))
+					{
+						RecoverPendingPurifications(State->GetUniqueId());
+					}
+				}
+			}
 		}
 	});
 }

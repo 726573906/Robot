@@ -10,7 +10,6 @@ namespace
 {
 	bool IsBuildingDataValid(const FBuildingData& Data)
 	{
-		const bool bLegacyHealth = Data.MaxHealth == -1.0f && Data.CurrentHealth == -1.0f;
 		const bool bValidHealth = Data.MaxHealth >= 1.0f && Data.CurrentHealth >= 0.0f
 			&& Data.CurrentHealth <= Data.MaxHealth;
 		bool bValidRepairData = !Data.RepairData.bRepairing
@@ -34,7 +33,7 @@ namespace
 			&& Data.BuildStartTime >= 0 && Data.BuildTime >= -1
 			&& Data.ItemValue >= -1
 			&& FMath::IsFinite(Data.MaxHealth) && FMath::IsFinite(Data.CurrentHealth)
-			&& (bLegacyHealth || bValidHealth) && bValidRepairData
+			&& bValidHealth && bValidRepairData
 			&& RobotSaveDataValidation::IsTransformValid(Data.Transform)
 			&& static_cast<uint8>(Data.State) <= static_cast<uint8>(EBuildingState::Complete);
 	}
@@ -46,9 +45,8 @@ bool UBuildingDataSaveGame::ValidateSaveData() const
 	{
 		return false;
 	}
-	const bool bLegacyClock = ServerCreatedUnixTime == 0 && AccumulatedServerRunSeconds == 0;
-	if (!bLegacyClock && (ServerCreatedUnixTime <= 0 || AccumulatedServerRunSeconds < 0
-		|| ServerCreatedUnixTime > MAX_int64 - AccumulatedServerRunSeconds))
+	if (ServerCreatedUnixTime <= 0 || AccumulatedServerRunSeconds < 0
+		|| ServerCreatedUnixTime > MAX_int64 - AccumulatedServerRunSeconds)
 	{
 		return false;
 	}

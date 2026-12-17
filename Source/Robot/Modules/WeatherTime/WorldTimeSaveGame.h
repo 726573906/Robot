@@ -32,10 +32,7 @@ public:
 		{
 			return false;
 		}
-		const bool bLegacyWeatherState = WeatherDayNumber == 0 && CurrentWeatherId.IsNone()
-			&& NextWeatherId.IsNone() && WeatherSeed == 0;
-		const bool bValidWeatherState = WeatherDayNumber >= 1 && !CurrentWeatherId.IsNone()
+		return WeatherDayNumber >= 1 && !CurrentWeatherId.IsNone()
 			&& !NextWeatherId.IsNone() && WeatherSeed != 0;
-		return bLegacyWeatherState || bValidWeatherState;
 	}
 };

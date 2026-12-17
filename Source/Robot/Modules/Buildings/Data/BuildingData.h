@@ -22,7 +22,7 @@ struct FBuildingData
 	UPROPERTY()
 	FString ItemId;
 	UPROPERTY()
-	/** 服务器玩家身份；旧世界存档可能保留平台身份键。 */
+	/** 服务器玩家身份。 */
 	FString OwnerUserId;
 	/** 系统建筑配置 Key；非系统建筑为空。 */
 	UPROPERTY()
