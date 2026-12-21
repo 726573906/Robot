@@ -41,6 +41,7 @@ using FRobotWriteSaveCallback = TFunction<void(bool bWasSuccessful)>;
  * 规则：禁止用 bLoaded/bDirty/bSaving/bFailed 等 bool 拼接数据状态。状态只能从这里判断；
  * 观察平台 API 某次返回结果的 bSaw* 字段不是生命周期状态，仅用于本次加载错误分类。
  */
+UENUM(BlueprintType)
 enum class ERobotSaveRuntimeState : uint8
 {
 	Unloaded,
@@ -227,6 +228,13 @@ public:
 	/** 玩家取消恢复，所有等待中的存档以失败结束，原存档保持不变。 */
 	static bool CancelSaveRecoveryForPlayer(UGameInstance* GameInstance,
 		const FUniqueNetIdRepl& UserId);
+	/**
+	 * 只读查询玩家所有存档模块的聚合状态，不加载磁盘、不修改状态。
+	 * 多模块同时存在时返回优先级最高的状态，确保 UI 不会把一个模块的 Loaded
+	 * 误认为整个玩家存档已经可以进入。
+	 */
+	static ERobotSaveRuntimeState GetPlayerSaveRuntimeState(UGameInstance* GameInstance,
+		const FUniqueNetIdRepl& UserId);
 	/** 由服务器统一自动保存调度器调用；一次保存当前作用域下所有已加载模块。 */
 	static void AutoSaveAllForUser(UGameInstance* GameInstance,
 		const FUniqueNetIdRepl& UserId);
@@ -240,6 +248,8 @@ public:
 		const FRobotWriteSaveCallback& OnSaveComplete);
 	void ServerSaveGame(const FUniqueNetIdRepl& UserId);
 	void ServerSaveGame(const FUniqueNetIdRepl& UserId, const FRobotWriteSaveCallback& OnSaveComplete);
+	/** 查询本存档模块的内存状态；不触发加载，也不改变任何状态。 */
+	ERobotSaveRuntimeState GetSaveRuntimeState(const FUniqueNetIdRepl& UserId) const;
 
 	FUniqueNetIdRepl Client_GetPlatformUserId(const ULocalPlayer* LocalPlayer = nullptr) const;
 	FRobotSaveId ResolveSaveId(const FUniqueNetIdRepl& UserId, const FString& SlotName = FString()) const;

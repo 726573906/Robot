@@ -60,6 +60,27 @@ namespace
 		default: return TEXT("Local");
 		}
 	}
+
+	int32 GetSaveRuntimeStatePriority(const ERobotSaveRuntimeState State)
+	{
+		switch (State)
+		{
+		case ERobotSaveRuntimeState::RecoverySaving: return 120;
+		case ERobotSaveRuntimeState::RecoveryPending: return 110;
+		case ERobotSaveRuntimeState::AwaitingRecoveryDecision: return 100;
+		case ERobotSaveRuntimeState::Loading: return 90;
+		case ERobotSaveRuntimeState::Saving: return 80;
+		case ERobotSaveRuntimeState::ChangedWhileSaving: return 75;
+		case ERobotSaveRuntimeState::SaveFailed: return 70;
+		case ERobotSaveRuntimeState::LoadFailed: return 65;
+		case ERobotSaveRuntimeState::ReadOnly: return 60;
+		case ERobotSaveRuntimeState::Changed: return 50;
+		case ERobotSaveRuntimeState::Loaded: return 20;
+		case ERobotSaveRuntimeState::SaveSucceeded: return 20;
+		case ERobotSaveRuntimeState::Unloaded: return 0;
+		default: return 0;
+		}
+	}
 }
 
 bool FRobotSaveId::IsValid() const
@@ -197,6 +218,32 @@ bool USaveGameSubsystem::CancelSaveRecoveryForPlayer(UGameInstance* GameInstance
 		}
 	}
 	return bCancelledAny;
+}
+
+ERobotSaveRuntimeState USaveGameSubsystem::GetPlayerSaveRuntimeState(UGameInstance* GameInstance,
+	const FUniqueNetIdRepl& UserId)
+{
+	if (!GameInstance || !UserId.IsValid()) return ERobotSaveRuntimeState::Unloaded;
+	ERobotSaveRuntimeState Result = ERobotSaveRuntimeState::Unloaded;
+	int32 ResultPriority = GetSaveRuntimeStatePriority(Result);
+	for (auto It = RegisteredSaveSubsystems.CreateIterator(); It; ++It)
+	{
+		USaveGameSubsystem* Subsystem = It->Get();
+		if (!Subsystem)
+		{
+			It.RemoveCurrent();
+			continue;
+		}
+		if (Subsystem->GetGameInstance() != GameInstance) continue;
+		const ERobotSaveRuntimeState Candidate = Subsystem->GetSaveRuntimeState(UserId);
+		const int32 CandidatePriority = GetSaveRuntimeStatePriority(Candidate);
+		if (CandidatePriority > ResultPriority)
+		{
+			Result = Candidate;
+			ResultPriority = CandidatePriority;
+		}
+	}
+	return Result;
 }
 
 void USaveGameSubsystem::AutoSaveAllForUser(UGameInstance* GameInstance,
@@ -1315,6 +1362,14 @@ void USaveGameSubsystem::ServerSaveGame(const FUniqueNetIdRepl& UserId, const FR
 	}
 	ReportStorageIssue(UserId, Key, TEXT("Save.NotLoaded"), NSLOCTEXT("RobotSaveGame", "NotLoaded", "存档尚未加载完成，本次保存已延后。"), ERobotPromptSeverity::Warning);
 	if (OnSaveComplete) OnSaveComplete(false);
+}
+
+ERobotSaveRuntimeState USaveGameSubsystem::GetSaveRuntimeState(const FUniqueNetIdRepl& UserId) const
+{
+	const FRobotSaveId SaveId = ResolveSaveId(UserId);
+	if (!SaveId.IsValid()) return ERobotSaveRuntimeState::Unloaded;
+	const FRobotSaveSlotState* State = SlotStates.Find(SaveId.ToCacheKey());
+	return State ? State->RuntimeState : ERobotSaveRuntimeState::Unloaded;
 }
 
 FString USaveGameSubsystem::GetPhysicalSlotName(const FString& Key) const
