@@ -362,9 +362,9 @@ void UPetSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	DestroyPlayerPet(UserId);
 	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, UBaseSaveGame* InSaveGame)
 	{
-		if (!bSucceeded || !Cast<UPetSaveGame>(InSaveGame)) InitSaveGame(UserId);
 		if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
-			Server->CompletePlayerLoad(UserId, SaveParticipantName, GetSaveGame<UPetSaveGame>(UserId) != nullptr);
+			Server->CompletePlayerLoad(UserId, SaveParticipantName,
+				bSucceeded && Cast<UPetSaveGame>(InSaveGame) != nullptr);
 	});
 }
 
@@ -384,8 +384,18 @@ void UPetSubsystem::OnServerPlayerReady(const FUniqueNetIdRepl& UserId, const bo
 
 void UPetSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 {
-	ClearPlayerSummons(UserId);
-	DestroyPlayerPet(UserId);
+	const TWeakObjectPtr<UPetSubsystem> WeakThis(this);
+	if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+	{
+		Server->DeferUntilPlayerOffline(UserId, [WeakThis, UserId]()
+		{
+			if (UPetSubsystem* Subsystem = WeakThis.Get())
+			{
+				Subsystem->ClearPlayerSummons(UserId);
+				Subsystem->DestroyPlayerPet(UserId);
+			}
+		});
+	}
 	ServerSaveGame(UserId, [this, UserId](const bool bSucceeded)
 	{
 		if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())

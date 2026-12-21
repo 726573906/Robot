@@ -7,6 +7,7 @@
 #include "Robot/Core/Map/MapManagerSubsystem.h"
 #include "Robot/Core/Player/RobotPlayerIdentity.h"
 #include "Robot/Core/Player/RobotPlayerState.h"
+#include "Robot/Core/SaveGame/SaveGameSubsystem.h"
 #include "Robot/Core/Character/AbilitySystem/RobotAbilitySystemComponent.h"
 #include "Robot/Core/Character/RobotDeathState.h"
 #include "Robot/Modules/Chest/TreasureChestComponent.h"
@@ -287,6 +288,28 @@ void ARobotPlayerController::NotifyClientPrompt(const FName Code, const FText& M
 		{
 			PromptSubsystem->ShowPrompt(Code, Message, Severity, RequestId);
 		}
+	}
+}
+
+void ARobotPlayerController::Req_ConfirmCreateNewSave_Implementation()
+{
+	if (!HasAuthority() || !PlayerState || !PlayerState->GetUniqueId().IsValid()) return;
+	if (!USaveGameSubsystem::ConfirmCreateNewSaveForPlayer(GetGameInstance(), PlayerState->GetUniqueId()))
+	{
+		NotifyClientPrompt(TEXT("Save.RecoveryNotPending"),
+			NSLOCTEXT("RobotSaveGame", "RecoveryNotPending", "当前没有等待确认的异常存档恢复请求。"),
+			ERobotPromptSeverity::Warning);
+	}
+}
+
+void ARobotPlayerController::Req_CancelSaveRecovery_Implementation()
+{
+	if (!HasAuthority() || !PlayerState || !PlayerState->GetUniqueId().IsValid()) return;
+	if (!USaveGameSubsystem::CancelSaveRecoveryForPlayer(GetGameInstance(), PlayerState->GetUniqueId()))
+	{
+		NotifyClientPrompt(TEXT("Save.RecoveryNotPending"),
+			NSLOCTEXT("RobotSaveGame", "RecoveryNotPending", "当前没有等待取消的异常存档恢复请求。"),
+			ERobotPromptSeverity::Warning);
 	}
 }
 

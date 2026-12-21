@@ -50,6 +50,7 @@ protected:
 	virtual FString GetSlotName() const override;
 	virtual TSubclassOf<UBaseSaveGame> GetSaveGameClass() override;
 	virtual void Init(const FUniqueNetIdRepl& UserId) override;
+	virtual void OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId, bool bSucceeded) override;
 
 private:
 	void BindServer(FSubsystemCollectionBase& Collection);
@@ -57,9 +58,14 @@ private:
 	void OnServerStartGame(const FUniqueNetIdRepl& UserId);
 	UFUNCTION()
 	void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
+	UFUNCTION()
+	void OnServerAutoSave(const FUniqueNetIdRepl& UserId);
+	void MarkWorldDirty();
 
 	void InitializeChest(UTreasureChestComponent* TreasureChest);
 	void PersistInitialChest(UTreasureChestComponent* TreasureChest, const FTreasureChestData& ChestData);
+	/** 清除某个宝箱初始落盘的重试计数与定时器。 */
+	void ClearInitialChestPersistRetry(const FString& ChestId);
 	void InitializeRegisteredChests();
 	void FinishTransfer(UTreasureChestComponent* TreasureChest, const FTreasureChestTransferJournal& Journal);
 	void RecoverPendingTransfers();
@@ -82,6 +88,9 @@ private:
 	TMap<FString, FString> RewardReadAuthorizedUsers;
 	FTimerHandle PendingOpenRecoveryTimer;
 	FTimerHandle PendingTransferRecoveryTimer;
+	/** 初始宝箱落盘有界重试：按 ChestId 记录已失败次数与对应定时器。 */
+	TMap<FString, int32> InitialChestPersistRetryCounts;
+	TMap<FString, FTimerHandle> InitialChestPersistRetryTimers;
 	bool bWorldLoadInProgress = false;
 	bool bWorldSaveReady = false;
 	bool bWorldDirty = false;

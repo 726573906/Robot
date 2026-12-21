@@ -31,6 +31,13 @@ void UTimeSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UTimeSubsystem::Deinitialize()
 {
+	if (UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->OnServerStartGame.RemoveAll(this);
+		Server->OnServerQuitGame.RemoveAll(this);
+		Server->OnServerAutoSave.RemoveAll(this);
+	}
 	Server_StopTick();
 	PendingLoadPlayers.Empty();
 	bWorldLoadInProgress = false;
@@ -50,7 +57,8 @@ void UTimeSubsystem::Server_SetTime(const double TimeSeconds)
 		NextAutoSaveAttemptPlatformSeconds = 0.0;
 		if (bWorldSaveReady && !bAutoSaveInFlight)
 		{
-			AutoSaveWorldTime();
+			// 自动保存统一由 UServerSubsystem 调度；这里只标记下一次统一事件需要同步。
+			NextAutoSaveAttemptPlatformSeconds = 0.0;
 		}
 	}
 }
@@ -106,11 +114,6 @@ void UTimeSubsystem::Server_UpdateTime()
 		NextAutoSaveAttemptPlatformSeconds = 0.0;
 	}
 	PublishTimeSnapshot(true);
-	if (bWorldSaveReady && !bAutoSaveInFlight
-		&& (NextAutoSaveAttemptPlatformSeconds <= 0.0 || Now >= NextAutoSaveAttemptPlatformSeconds))
-	{
-		AutoSaveWorldTime();
-	}
 }
 
 void UTimeSubsystem::Server_StopTick()
@@ -481,6 +484,7 @@ void UTimeSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 	ServerSubsystem->RegisterSaveParticipant(WorldTimeSaveParticipant);
 	ServerSubsystem->OnServerStartGame.AddDynamic(this, &UTimeSubsystem::OnServerStartGame);
 	ServerSubsystem->OnServerQuitGame.AddDynamic(this, &UTimeSubsystem::OnServerQuitGame);
+	ServerSubsystem->OnServerAutoSave.AddDynamic(this, &UTimeSubsystem::OnServerAutoSave);
 }
 
 FString UTimeSubsystem::GetSaveOwnerKey(const FUniqueNetIdRepl& UserId) const
@@ -550,14 +554,8 @@ void UTimeSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	Server_LoadSaveGame(WorldSaveId, [this, WorldSaveId](const bool bSucceeded, UBaseSaveGame* InSaveGame)
 	{
 		bWorldLoadInProgress = false;
-		if (!bSucceeded || !Cast<UWorldTimeSaveGame>(InSaveGame))
-		{
-			if (!GetSaveGame<UWorldTimeSaveGame>(WorldSaveId))
-			{
-				InitSaveGame(WorldSaveId);
-			}
-		}
-		bWorldSaveReady = GetSaveGame<UWorldTimeSaveGame>(WorldSaveId) != nullptr;
+		bWorldSaveReady = bSucceeded && Cast<UWorldTimeSaveGame>(InSaveGame) != nullptr
+			&& GetSaveGame<UWorldTimeSaveGame>(WorldSaveId) != nullptr;
 		if (bWorldSaveReady)
 		{
 			Init(WorldSaveId);
@@ -571,11 +569,31 @@ void UTimeSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 			else
 			{
 				PublishTimeSnapshot(true);
-				AutoSaveWorldTime();
 			}
 		}
 		CompletePendingLoads(bWorldSaveReady);
 	});
+}
+
+void UTimeSubsystem::OnServerAutoSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid() || !bWorldSaveReady) return;
+	if (UWorldTimeSaveGame* SaveGame = GetSaveGame<UWorldTimeSaveGame>(FUniqueNetIdRepl()))
+	{
+		WriteStateToSaveGame(SaveGame);
+		MarkSaveDataChanged(UserId);
+	}
+}
+
+void UTimeSubsystem::OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId,
+	const bool bSucceeded)
+{
+	if (!UserId.IsValid() && bSucceeded && !HasUncommittedSaveData(UserId))
+	{
+		LastAutoSavePlatformSeconds = FPlatformTime::Seconds();
+		NextAutoSaveAttemptPlatformSeconds = LastAutoSavePlatformSeconds
+			+ FMath::Max(5.0, static_cast<double>(AutoSaveIntervalSeconds));
+	}
 }
 
 void UTimeSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
@@ -616,45 +634,13 @@ void UTimeSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 
 void UTimeSubsystem::AutoSaveWorldTime()
 {
-	const FUniqueNetIdRepl WorldSaveId;
-	UWorldTimeSaveGame* SaveGame = GetSaveGame<UWorldTimeSaveGame>(WorldSaveId);
-	if (!bWorldSaveReady || !SaveGame || bAutoSaveInFlight)
+	// 兼容旧调用点：实际准备和落盘必须经过服务器统一自动保存事件，
+	// 避免时间模块绕过中央调度器自行启动一条保存链。
+	if (UServerSubsystem* ServerSubsystem = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
 	{
-		return;
+		ServerSubsystem->RequestAutoSaveAll();
 	}
-	bAutoSaveInFlight = true;
-	NextAutoSaveAttemptPlatformSeconds = FPlatformTime::Seconds()
-		+ FMath::Max(1.0, static_cast<double>(AutoSaveRetryDelaySeconds));
-	RefreshCalendarState();
-	const uint64 SavedCalendarRevision = CalendarStateRevision;
-	WriteStateToSaveGame(SaveGame);
-	const TWeakObjectPtr<UTimeSubsystem> WeakThis(this);
-	Server_SaveSaveGame(WorldSaveId, SaveGame, [WeakThis, SavedCalendarRevision](const bool bSucceeded)
-	{
-		if (UTimeSubsystem* Subsystem = WeakThis.Get())
-		{
-			Subsystem->bAutoSaveInFlight = false;
-			if (bSucceeded)
-			{
-				Subsystem->LastAutoSavePlatformSeconds = FPlatformTime::Seconds();
-				if (Subsystem->CalendarStateRevision != SavedCalendarRevision)
-				{
-					Subsystem->NextAutoSaveAttemptPlatformSeconds = 0.0;
-					Subsystem->AutoSaveWorldTime();
-				}
-				else
-				{
-					Subsystem->NextAutoSaveAttemptPlatformSeconds = Subsystem->LastAutoSavePlatformSeconds
-						+ FMath::Max(5.0, static_cast<double>(Subsystem->AutoSaveIntervalSeconds));
-				}
-			}
-			else
-			{
-				Subsystem->NextAutoSaveAttemptPlatformSeconds = FPlatformTime::Seconds()
-					+ FMath::Max(1.0, static_cast<double>(Subsystem->AutoSaveRetryDelaySeconds));
-			}
-		}
-	});
 }
 
 void UTimeSubsystem::CompletePendingLoads(const bool bSucceeded)

@@ -275,14 +275,10 @@ void UCoreBlueprintSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
 	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, UBaseSaveGame* SaveObject)
 	{
-		if (!bSucceeded || !Cast<UCoreBlueprintSaveGame>(SaveObject))
-		{
-			InitSaveGame(UserId);
-		}
 		if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
 			Server->CompletePlayerLoad(UserId, CoreBlueprintSaveParticipant,
-				GetSaveGame<UCoreBlueprintSaveGame>(UserId) != nullptr);
+				bSucceeded && Cast<UCoreBlueprintSaveGame>(SaveObject) != nullptr);
 		}
 	});
 }

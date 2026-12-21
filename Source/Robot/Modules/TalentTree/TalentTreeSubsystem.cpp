@@ -920,15 +920,14 @@ void UTalentTreeSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
 	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, UBaseSaveGame* InSaveGame)
 	{
-		if (!bSucceeded || !Cast<UTalentTreeSaveGame>(InSaveGame))
+		const bool bValidSave = bSucceeded && Cast<UTalentTreeSaveGame>(InSaveGame) != nullptr;
+		if (bValidSave)
 		{
-			InitSaveGame(UserId);
+			Init(UserId);
 		}
-		Init(UserId);
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
-			ServerSubsystem->CompletePlayerLoad(UserId, TalentTreeSaveParticipant,
-				GetSaveGame<UTalentTreeSaveGame>(UserId) != nullptr);
+			ServerSubsystem->CompletePlayerLoad(UserId, TalentTreeSaveParticipant, bValidSave);
 		}
 	});
 }

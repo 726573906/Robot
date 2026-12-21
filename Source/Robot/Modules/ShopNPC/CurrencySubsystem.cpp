@@ -811,17 +811,13 @@ void UCurrencySubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	{
 		if (!bSucceeded)
 		{
-			// 区分首次运行与损坏文件：损坏文件先隔离再建空存档，避免空档覆盖原文件。
+			// 统一加载层已经报告异常并阻止进入；这里不能再补建空存档。
 			EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
-		}
-		else if (!Cast<UCurrencySaveGame>(SaveGame) && !GetSaveGame<UCurrencySaveGame>(UserId))
-		{
-			InitSaveGame(UserId);
 		}
 		if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
 			Server->CompletePlayerLoad(UserId, CurrencySaveParticipant,
-				GetSaveGame<UCurrencySaveGame>(UserId) != nullptr);
+				bSucceeded && Cast<UCurrencySaveGame>(SaveGame) != nullptr);
 		}
 	});
 }

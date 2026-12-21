@@ -36,6 +36,13 @@ void URandomEventBoxSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void URandomEventBoxSubsystem::Deinitialize()
 {
+	if (UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->OnServerStartGame.RemoveAll(this);
+		Server->OnServerQuitGame.RemoveAll(this);
+		Server->OnServerAutoSave.RemoveAll(this);
+	}
 	if (UWorld* World = GetWorld()) World->GetTimerManager().ClearTimer(DropTickTimer);
 	RegisteredBoxes.Empty();
 	ActiveDrops.Empty();
@@ -52,6 +59,7 @@ void URandomEventBoxSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 	Server->RegisterSaveParticipant(SaveParticipant);
 	Server->OnServerStartGame.AddDynamic(this, &URandomEventBoxSubsystem::OnServerStartGame);
 	Server->OnServerQuitGame.AddDynamic(this, &URandomEventBoxSubsystem::OnServerQuitGame);
+	Server->OnServerAutoSave.AddDynamic(this, &URandomEventBoxSubsystem::OnServerAutoSave);
 }
 
 FString URandomEventBoxSubsystem::GetSaveOwnerKey(const FUniqueNetIdRepl& UserId) const
@@ -287,7 +295,7 @@ bool URandomEventBoxSubsystem::CleanupDrop(const FString& BoxId, FRandomEventBox
 	State.bDropActive = false;
 	State.DropSpawnGameTime = -1.0;
 	State.DropTransform = FTransform::Identity;
-	bWorldDirty = true;
+	MarkWorldDirty();
 	return true;
 }
 
@@ -328,7 +336,7 @@ void URandomEventBoxSubsystem::InitializeEventBox(ARandomEventBox* EventBox)
 	}
 	if (!ActiveDrops.Contains(EventBox->BoxId))
 	{
-		if (SpawnDrop(EventBox, Config, State, true)) bWorldDirty = true;
+		if (SpawnDrop(EventBox, Config, State, true)) MarkWorldDirty();
 	}
 }
 
@@ -368,7 +376,7 @@ bool URandomEventBoxSubsystem::Server_PlayerEnteredEventBox(ARandomEventBox* Eve
 		State.DropSpawnGameTime = Now;
 		SpawnDrop(EventBox, Config, State, false);
 	}
-	bWorldDirty = true;
+	MarkWorldDirty();
 	SaveWorldState();
 	return true;
 }
@@ -401,7 +409,25 @@ void URandomEventBoxSubsystem::TickDrops()
 			}
 		}
 	}
-	if (bWorldDirty) SaveWorldState();
+	// 运行态变化只等待服务器统一自动保存事件，不在每秒 Tick 中自行启动写入链。
+}
+
+void URandomEventBoxSubsystem::OnServerAutoSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid() || !bWorldSaveReady || !bWorldDirty) return;
+	if (!HasUncommittedSaveData(UserId)) bWorldDirty = false;
+}
+
+void URandomEventBoxSubsystem::MarkWorldDirty()
+{
+	bWorldDirty = true;
+	MarkSaveDataChanged(FUniqueNetIdRepl());
+}
+
+void URandomEventBoxSubsystem::OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId,
+	const bool bSucceeded)
+{
+	if (!UserId.IsValid() && bSucceeded && !HasUncommittedSaveData(UserId)) bWorldDirty = false;
 }
 
 void URandomEventBoxSubsystem::SaveWorldState()
@@ -421,7 +447,7 @@ void URandomEventBoxSubsystem::SaveWorldState()
 			if (!bSucceeded)
 			{
 				// 写失败保留脏标记，下一次变更或退出时重试，不在回调内立即重入。
-				Subsystem->bWorldDirty = true;
+				Subsystem->MarkWorldDirty();
 			}
 			TArray<FRobotWriteSaveCallback> Callbacks = MoveTemp(Subsystem->PendingWorldSaveCallbacks);
 			Subsystem->PendingWorldSaveCallbacks.Reset();

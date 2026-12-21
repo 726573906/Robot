@@ -222,19 +222,17 @@ void ARobotPlayerState::InitTaskComponent()
 	UE_LOG(LogTemp, Error, TEXT("未加载 RobotTaskConfigDataAsset，任务组件不会创建。"));
 }
 
-void ARobotPlayerState::Req_QuitGame()
+void ARobotPlayerState::Req_QuitGame_Implementation()
 {
-	const ARobotPlayerController* PlayerController = GetRobotPlayerController();
-	if (!HasAuthority() || (PlayerController && PlayerController->IsLocalController()))
+	if (!HasAuthority() || !GetUniqueId().IsValid()) return;
+	UServerSubsystem* Server = GetGameInstance() ? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr;
+	if (!Server || !Server->QuitGame(GetUniqueId(), true))
 	{
-		if (UWorldContextSubsystem* WorldContext = GetGameInstance()->GetSubsystem<UWorldContextSubsystem>())
+		if (ARobotPlayerController* Controller = GetRobotPlayerController())
 		{
-			WorldContext->ClearCurrentWorld();
-		}
-		if (UGameInstance* GameInstance = GetGameInstance())
-		{
-			// 由实际断开连接触发服务器 GameMode::Logout，客户端不再直接修改服务器玩家生命周期。
-			GameInstance->ReturnToMainMenu();
+			Controller->NotifyClientPrompt(TEXT("Save.ExitRequestRejected"),
+				FText::FromString(TEXT("当前不能开始退出保存，请稍后再次尝试。")),
+				ERobotPromptSeverity::Warning);
 		}
 	}
 }

@@ -206,10 +206,6 @@ void UDialogueSubsystem::EnsureSaveGame(ARobotPlayerState* PlayerState,
 				// 没有历史文件时从空的个人存档开始；损坏文件先隔离，不会被空档覆盖。
 				Subsystem->EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
 			}
-			else if (!Cast<UDialogueSaveGame>(LoadedSaveGame) && !Subsystem->GetSaveGame<UDialogueSaveGame>(UserId))
-			{
-				Subsystem->InitSaveGame(UserId);
-			}
 			if (Callback) Callback(Subsystem->GetSaveGame<UDialogueSaveGame>(UserId));
 		});
 }
@@ -706,22 +702,28 @@ void UDialogueSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 		{
 			EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
 		}
-		else if (!Cast<UDialogueSaveGame>(SaveObject) && !GetSaveGame<UDialogueSaveGame>(UserId))
-		{
-			InitSaveGame(UserId);
-		}
 		if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
 			Server->CompletePlayerLoad(UserId, DialogueSaveParticipant,
-				GetSaveGame<UDialogueSaveGame>(UserId) != nullptr);
+				bSucceeded && Cast<UDialogueSaveGame>(SaveObject) != nullptr);
 		}
 	});
 }
 
 void UDialogueSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 {
-	ActiveSessions.Remove(RobotPlayerIdentity::MakeKey(UserId));
 	const TWeakObjectPtr<UDialogueSubsystem> WeakThis(this);
+	if (UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->DeferUntilPlayerOffline(UserId, [WeakThis, UserId]()
+		{
+			if (UDialogueSubsystem* Subsystem = WeakThis.Get())
+			{
+				Subsystem->ActiveSessions.Remove(RobotPlayerIdentity::MakeKey(UserId));
+			}
+		});
+	}
 	ServerSaveGame(UserId, [WeakThis, UserId](const bool bSucceeded)
 	{
 		if (UDialogueSubsystem* Subsystem = WeakThis.Get())

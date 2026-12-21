@@ -21,6 +21,13 @@ void UHarvestSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UHarvestSubsystem::Deinitialize()
 {
+	if (UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->OnServerStartGame.RemoveAll(this);
+		Server->OnServerQuitGame.RemoveAll(this);
+		Server->OnServerAutoSave.RemoveAll(this);
+	}
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(PendingLoadTimer);
@@ -81,14 +88,14 @@ bool UHarvestSubsystem::RefreshResourceState(const FString& ResourceKey, const i
 		State = &SaveGame->Resources.Add(ResourceKey);
 		State->RemainingUses = MaxUses;
 		State->RespawnAtUnixSeconds = 0;
-		bWorldDirty = true;
+		MarkWorldDirty();
 	}
 	else if (State->RemainingUses <= 0 && State->RespawnAtUnixSeconds > 0
 		&& State->RespawnAtUnixSeconds <= FDateTime::UtcNow().ToUnixTimestamp())
 	{
 		State->RemainingUses = MaxUses;
 		State->RespawnAtUnixSeconds = 0;
-		bWorldDirty = true;
+		MarkWorldDirty();
 	}
 	State->RemainingUses = FMath::Clamp(State->RemainingUses, 0, MaxUses);
 	return true;
@@ -154,7 +161,7 @@ void UHarvestSubsystem::ConsumeResourceTransactional(const FUniqueNetIdRepl& Use
 	Journal.CommittedResourceState = State;
 	SaveGame->PendingTransactions.Add(Journal.TransactionId, Journal);
 	ActiveResourceTransactions.Add(ResourceKey);
-	bWorldDirty = true;
+	MarkWorldDirty();
 	const FString TransactionId = Journal.TransactionId;
 	const TWeakObjectPtr<UHarvestSubsystem> WeakThis(this);
 	Server_SaveSaveGame(FUniqueNetIdRepl(), SaveGame,
@@ -394,6 +401,7 @@ void UHarvestSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 	Server->RegisterSaveParticipant(HarvestSaveParticipant);
 	Server->OnServerStartGame.AddDynamic(this, &UHarvestSubsystem::OnServerStartGame);
 	Server->OnServerQuitGame.AddDynamic(this, &UHarvestSubsystem::OnServerQuitGame);
+	Server->OnServerAutoSave.AddDynamic(this, &UHarvestSubsystem::OnServerAutoSave);
 }
 
 void UHarvestSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
@@ -412,11 +420,8 @@ void UHarvestSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	Server_LoadSaveGame(FUniqueNetIdRepl(), [this](const bool bSucceeded, UBaseSaveGame* LoadedSave)
 	{
 		bWorldLoadInProgress = false;
-		if (!bSucceeded || !Cast<UHarvestSaveGame>(LoadedSave))
-		{
-			InitSaveGame(FUniqueNetIdRepl());
-		}
-		bWorldSaveReady = GetSaveGame<UHarvestSaveGame>(FUniqueNetIdRepl()) != nullptr;
+		bWorldSaveReady = bSucceeded && Cast<UHarvestSaveGame>(LoadedSave) != nullptr
+			&& GetSaveGame<UHarvestSaveGame>(FUniqueNetIdRepl()) != nullptr;
 		if (!bWorldSaveReady)
 		{
 			const TMap<FString, FUniqueNetIdRepl> FailedPlayers = MoveTemp(PendingLoadPlayers);
@@ -534,11 +539,29 @@ void UHarvestSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 	}
 	ServerSaveGame(FUniqueNetIdRepl(), [this, UserId](const bool bSucceeded)
 	{
-		if (bSucceeded) bWorldDirty = false;
+		if (bSucceeded && !HasUncommittedSaveData(FUniqueNetIdRepl())) bWorldDirty = false;
 		if (UServerSubsystem* CurrentServer = GetGameInstance()
 			? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
 		{
 			CurrentServer->CompletePlayerSave(UserId, HarvestSaveParticipant, bSucceeded);
 		}
 	});
+}
+
+void UHarvestSubsystem::OnServerAutoSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid() || !bWorldSaveReady || !bWorldDirty) return;
+	if (!HasUncommittedSaveData(UserId)) bWorldDirty = false;
+}
+
+void UHarvestSubsystem::MarkWorldDirty()
+{
+	bWorldDirty = true;
+	MarkSaveDataChanged(FUniqueNetIdRepl());
+}
+
+void UHarvestSubsystem::OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId,
+	const bool bSucceeded)
+{
+	if (!UserId.IsValid() && bSucceeded && !HasUncommittedSaveData(UserId)) bWorldDirty = false;
 }

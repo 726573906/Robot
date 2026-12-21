@@ -121,6 +121,8 @@ protected:
 	virtual FString GetSlotName() const override;
 	/** 返回建筑世界存档类型。 */
 	virtual TSubclassOf<UBaseSaveGame> GetSaveGameClass() override;
+	virtual bool CanParticipateInUnifiedAutoSave(const FUniqueNetIdRepl& UserId) const override;
+	virtual bool PrepareDataForUnifiedSave(const FUniqueNetIdRepl& UserId) override;
 	/** 初始化空建筑世界存档。 */
 	virtual void Init(const FUniqueNetIdRepl& UserId) override;
 
@@ -207,8 +209,13 @@ private:
 	void MarkWorldDirty();
 	/** 在脏数据存在时提交建筑世界存档。 */
 	void SaveDirtyBuildings(const FRobotWriteSaveCallback& Callback = FRobotWriteSaveCallback());
-	/** 到达自动保存间隔时提交脏建筑数据。 */
+	/** 兼容旧调用点；自动保存现由 UServerSubsystem 统一调度。 */
 	void TryAutoSaveBuildings();
+	/** 统一自动保存事件只同步运行态到内存对象，实际落盘由 SaveGameSubsystem 统一执行。 */
+	void PrepareBuildingsForAutoSave();
+	UFUNCTION()
+	void OnServerAutoSave(const FUniqueNetIdRepl& UserId);
+	virtual void OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId, bool bSucceeded) override;
 	/** 返回建筑在父子树中的深度，循环或断链时返回最大值。 */
 	int32 GetBuildingDepth(const UBuildingItem* Item) const;
 	/** 不生成返还道具地递归销毁建筑树。 */
@@ -289,6 +296,8 @@ private:
 	bool bAutoSaveInFlight = false;
 	/** 每次建筑世界变更递增的内存修订号。 */
 	uint64 WorldDataRevision = 0;
+	/** 最近一次统一自动保存同步到 SaveGame 对象时对应的运行态修订号。 */
+	uint64 AutoSavePreparedWorldRevision = 0;
 	/** 建筑世界自动保存间隔秒数。 */
 	float AutoSaveIntervalSeconds = 60.0f;
 	/** 自动保存失败后的重试延迟秒数。 */

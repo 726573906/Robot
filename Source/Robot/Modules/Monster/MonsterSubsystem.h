@@ -53,6 +53,7 @@ protected:
 	virtual ERobotSaveScope GetSaveScope(const FUniqueNetIdRepl& UserId) const override;
 	virtual FString GetSlotName() const override;
 	virtual TSubclassOf<UBaseSaveGame> GetSaveGameClass() override;
+	virtual bool PrepareDataForUnifiedSave(const FUniqueNetIdRepl& UserId) override;
 
 private:
 	void BindServer(FSubsystemCollectionBase& Collection);
@@ -66,6 +67,8 @@ private:
 	FString MakeRewardChestId(FName SpawnId) const;
 	void ScheduleRespawn(const FMonsterSpawnDefinition& Spawn, int64 RespawnUnixSeconds);
 	void SaveSnapshotForMonster(AMonsterCharacter* Monster, bool bAlive, int64 NextRespawnUnixSeconds);
+	void MarkWorldDirty();
+	bool PrepareMonsterWorldState();
 	void CompletePendingLoads(bool bSucceeded);
 	const FMonsterSpawnDefinition* FindSpawn(FName SpawnId) const;
 	const FMonsterDefinition* FindDefinition(FName MonsterId) const;
@@ -74,6 +77,9 @@ private:
 	void OnServerStartGame(const FUniqueNetIdRepl& UserId);
 	UFUNCTION()
 	void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
+	UFUNCTION()
+	void OnServerAutoSave(const FUniqueNetIdRepl& UserId);
+	virtual void OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId, bool bSucceeded) override;
 
 	TMap<FName, TWeakObjectPtr<AMonsterCharacter>> ActiveMonsters;
 	TMap<FName, TWeakObjectPtr<AMonsterCharacter>> DeadMonsters;
@@ -83,9 +89,12 @@ private:
 	TMap<FName, FMonsterWorldSaveData> RuntimeSaveData;
 	TMap<FString, FUniqueNetIdRepl> PendingLoadPlayers;
 	FTimerHandle RespawnTickTimer;
+	/** 保留旧句柄以兼容旧生命周期；自动保存不再由本模块创建定时器。 */
 	FTimerHandle PeriodicSaveTimer;
 	bool bWorldSaveReady = false;
 	bool bWorldLoadInProgress = false;
 	bool bWorldDirty = false;
+	uint64 WorldDataRevision = 0;
+	uint64 AutoSavePreparedWorldRevision = 0;
 };
 

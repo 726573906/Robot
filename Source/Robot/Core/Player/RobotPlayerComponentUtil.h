@@ -18,7 +18,7 @@ namespace RobotPlayerComponentUtil
 	ROBOT_API bool CanPerformGameplayActions(const UActorComponent* Component);
 	ROBOT_API ARobotPlayerState* GetRobotPlayerState(const UActorComponent* Component);
 	ROBOT_API UInventoryComponent* GetInventoryComponent(const UActorComponent* Component);
-	/** 客户端显示/本地云存档使用的平台身份；不能用于服务器授权。 */
+	/** 客户端显示/平台身份；不能用于服务器授权。 */
 	ROBOT_API FUniqueNetIdRepl GetClientUserId(const UActorComponent* Component);
 	/** 服务器从拥有者 PlayerState 解析的平台身份。 */
 	ROBOT_API FUniqueNetIdRepl GetServerUserId(const UActorComponent* Component,

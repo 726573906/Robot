@@ -52,6 +52,12 @@ protected:
 private:
 	/** 注册世界矿机存档参与者和玩家生命周期事件。 */
 	void BindServer(FSubsystemCollectionBase& Collection);
+	/** 有界重试计数递增，返回本次失败累计次数。 */
+	int32 NextMiningRetryCount(const FString& Key);
+	/** 清除单个流程/建筑的重试计数与定时器。 */
+	void ClearMiningRetry(const FString& Key);
+	/** 清除全部重试定时器与计数（Deinitialize 与新一轮登录调用）。 */
+	void ClearAllMiningRetries();
 	/** 向所有等待世界存档的玩家报告本参与者加载结果。 */
 	void CompletePendingLoads(bool bSucceeded);
 	/** 重新尝试注册世界存档加载期间到达的矿机组件。 */
@@ -98,6 +104,10 @@ private:
 	TSet<FString> PendingStateSaveIds;
 	/** 正在等待拆除标记首次可靠落盘的建筑 ID。 */
 	TSet<FString> PreparingRemovalIds;
+	/** 有界重试：按流程标识（或建筑 ID）记录失败次数，上限 60 次。 */
+	TMap<FString, int32> RetryCounts;
+	/** 有界重试：按相同键保存成员化定时器句柄，避免局部句柄无法清理。 */
+	TMap<FString, FTimerHandle> RetryTimers;
 	/** 最终删除存档事务是否正在写盘。 */
 	bool bRemovalFinalizationInFlight = false;
 	/** 世界矿机存档是否正在执行首次异步加载。 */

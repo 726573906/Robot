@@ -1363,11 +1363,10 @@ void UMechanicalCoreSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	RuntimeCoresByUser.Remove(RobotPlayerIdentity::MakeKey(UserId));
 	Server_LoadSaveGame(UserId, [this, UserId](const bool bWasSuccessful, UBaseSaveGame* InSaveGame)
 	{
-		if (!bWasSuccessful || !Cast<UMechanicalCoreSaveGame>(InSaveGame)) InitSaveGame(UserId);
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
 			ServerSubsystem->CompletePlayerLoad(UserId, MechanicalCoreSaveParticipant,
-				GetSaveGame<UMechanicalCoreSaveGame>(UserId) != nullptr);
+				bWasSuccessful && Cast<UMechanicalCoreSaveGame>(InSaveGame) != nullptr);
 		}
 	});
 }
@@ -1403,9 +1402,19 @@ void UMechanicalCoreSubsystem::OnDataAssetsLoaded()
 
 void UMechanicalCoreSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 {
-	const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
-	RuntimeCoresByUser.Remove(UserKey);
-	ActiveCoreDamageSaves.Remove(UserKey);
+	const TWeakObjectPtr<UMechanicalCoreSubsystem> WeakThis(this);
+	if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+	{
+		Server->DeferUntilPlayerOffline(UserId, [WeakThis, UserId]()
+		{
+			if (UMechanicalCoreSubsystem* Subsystem = WeakThis.Get())
+			{
+				const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
+				Subsystem->RuntimeCoresByUser.Remove(UserKey);
+				Subsystem->ActiveCoreDamageSaves.Remove(UserKey);
+			}
+		});
+	}
 	ServerSaveGame(UserId, [this, UserId](const bool bSucceeded)
 	{
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())

@@ -1511,21 +1511,19 @@ void UInventorySubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	{
 		if (!bWasSuccessful)
 		{
-			// 区分首次运行与损坏文件：损坏文件先隔离再建空存档，避免空档覆盖原文件。
+			// 统一加载层已经报告异常并阻止进入；这里不能再补建空存档。
 			EnsureSaveGameAfterLoad(UserId, bWasSuccessful, bSaveNotFound);
 		}
-		else if (!Cast<UItemSaveGame>(InSaveGame) && !GetSaveGame<UItemSaveGame>(UserId))
-		{
-			InitSaveGame(UserId);
-		}
-		if (GetSaveGame<UItemSaveGame>(UserId))
+		if (bWasSuccessful && Cast<UItemSaveGame>(InSaveGame) != nullptr
+			&& GetSaveGame<UItemSaveGame>(UserId))
 		{
 			Init(UserId);
 			RecoverRecoveryItemTransactions(UserId);
 		}
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
-			ServerSubsystem->CompletePlayerLoad(UserId, InventorySaveParticipant, GetSaveGame<UItemSaveGame>(UserId) != nullptr);
+			ServerSubsystem->CompletePlayerLoad(UserId, InventorySaveParticipant,
+				bWasSuccessful && Cast<UItemSaveGame>(InSaveGame) != nullptr);
 		}
 	});
 }

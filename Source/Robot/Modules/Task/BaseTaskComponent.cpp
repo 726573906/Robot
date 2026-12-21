@@ -1106,6 +1106,13 @@ void UTaskSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UTaskSubsystem::Deinitialize()
 {
+	if (UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->OnServerStartGame.RemoveAll(this);
+		Server->OnServerQuitGame.RemoveAll(this);
+		Server->OnServerPlayerReady.RemoveAll(this);
+	}
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(DailyResetTimer);
@@ -1262,9 +1269,8 @@ void UTaskSubsystem::EnsureWorldTasksLoaded()
 	Server_LoadSaveGame(FUniqueNetIdRepl(), [this](const bool bSucceeded, UBaseSaveGame* SaveGame)
 	{
 		bWorldTasksLoading = false;
-		if (!bSucceeded || !Cast<UTaskSaveGame>(SaveGame)) InitSaveGame(FUniqueNetIdRepl());
 		const UTaskSaveGame* WorldSave = GetSaveGame<UTaskSaveGame>(FUniqueNetIdRepl());
-		bWorldTasksReady = WorldSave != nullptr;
+		bWorldTasksReady = bSucceeded && Cast<UTaskSaveGame>(SaveGame) != nullptr && WorldSave != nullptr;
 		if (WorldSave)
 		{
 			for (const TPair<FName, FPurificationTransactionJournal>& Pending : WorldSave->PendingPurifications)
@@ -1932,14 +1938,14 @@ void UTaskSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	EnsureWorldTasksLoaded();
 	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, UBaseSaveGame* SaveGame)
 	{
-		if (!bSucceeded || !Cast<UTaskSaveGame>(SaveGame))
+		const bool bValidSave = bSucceeded && Cast<UTaskSaveGame>(SaveGame) != nullptr;
+		if (bValidSave)
 		{
-			InitSaveGame(UserId);
+			Init(UserId);
 		}
-		Init(UserId);
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
-			ServerSubsystem->CompletePlayerLoad(UserId, TaskSaveParticipant, GetSaveGame<UTaskSaveGame>(UserId) != nullptr);
+			ServerSubsystem->CompletePlayerLoad(UserId, TaskSaveParticipant, bValidSave);
 		}
 	});
 }

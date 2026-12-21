@@ -20,6 +20,13 @@ void UNPCWorldSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UNPCWorldSubsystem::Deinitialize()
 {
+	if (UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->OnServerStartGame.RemoveAll(this);
+		Server->OnServerQuitGame.RemoveAll(this);
+		Server->OnServerAutoSave.RemoveAll(this);
+	}
 	RegisteredNPCs.Empty();
 	SavingNPCIds.Empty();
 	PendingLoadPlayers.Empty();
@@ -101,7 +108,7 @@ bool UNPCWorldSubsystem::SaveNPCState(UNPCWorldStateComponent* Component)
 	FNPCWorldSaveData& Data = SaveGame->NPCStates.Add(NPCId);
 	Data.Transform = Component->GetOwner()->GetActorTransform();
 	Data.bActive = Component->IsNPCActive();
-	bWorldDirty = true;
+	MarkWorldDirty();
 	SavingNPCIds.Add(NPCId);
 	const TWeakObjectPtr<UNPCWorldSubsystem> WeakThis(this);
 	const TWeakObjectPtr<UNPCWorldStateComponent> WeakComponent(Component);
@@ -145,7 +152,7 @@ void UNPCWorldSubsystem::InitializeNPC(UNPCWorldStateComponent* Component)
 	FNPCWorldSaveData& NewData = SaveGame->NPCStates.Add(NPCId);
 	NewData.Transform = Component->GetOwner()->GetActorTransform();
 	NewData.bActive = Component->IsNPCActive();
-	bWorldDirty = true;
+	MarkWorldDirty();
 }
 
 void UNPCWorldSubsystem::InitializeRegisteredNPCs()
@@ -163,6 +170,7 @@ void UNPCWorldSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 	Server->RegisterSaveParticipant(NPCWorldSaveParticipant);
 	Server->OnServerStartGame.AddDynamic(this, &UNPCWorldSubsystem::OnServerStartGame);
 	Server->OnServerQuitGame.AddDynamic(this, &UNPCWorldSubsystem::OnServerQuitGame);
+	Server->OnServerAutoSave.AddDynamic(this, &UNPCWorldSubsystem::OnServerAutoSave);
 }
 
 void UNPCWorldSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
@@ -178,8 +186,8 @@ void UNPCWorldSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	Server_LoadSaveGame(FUniqueNetIdRepl(), [this](const bool bSucceeded, UBaseSaveGame* LoadedSave)
 	{
 		bWorldLoadInProgress = false;
-		if (!bSucceeded || !Cast<UNPCWorldSaveGame>(LoadedSave)) InitSaveGame(FUniqueNetIdRepl());
-		bWorldSaveReady = GetSaveGame<UNPCWorldSaveGame>(FUniqueNetIdRepl()) != nullptr;
+		bWorldSaveReady = bSucceeded && Cast<UNPCWorldSaveGame>(LoadedSave) != nullptr
+			&& GetSaveGame<UNPCWorldSaveGame>(FUniqueNetIdRepl()) != nullptr;
 		if (bWorldSaveReady) InitializeRegisteredNPCs();
 		CompletePendingLoads(bWorldSaveReady);
 	});
@@ -198,6 +206,24 @@ void UNPCWorldSubsystem::CompletePendingLoads(const bool bSucceeded)
 	}
 }
 
+void UNPCWorldSubsystem::OnServerAutoSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid() || !bWorldSaveReady || !bWorldDirty) return;
+	if (!HasUncommittedSaveData(UserId)) bWorldDirty = false;
+}
+
+void UNPCWorldSubsystem::MarkWorldDirty()
+{
+	bWorldDirty = true;
+	MarkSaveDataChanged(FUniqueNetIdRepl());
+}
+
+void UNPCWorldSubsystem::OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId,
+	const bool bSucceeded)
+{
+	if (!UserId.IsValid() && bSucceeded && !HasUncommittedSaveData(UserId)) bWorldDirty = false;
+}
+
 void UNPCWorldSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 {
 	UServerSubsystem* Server = GetGameInstance()
@@ -209,7 +235,7 @@ void UNPCWorldSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 	}
 	ServerSaveGame(FUniqueNetIdRepl(), [this, UserId](const bool bSucceeded)
 	{
-		if (bSucceeded) bWorldDirty = false;
+		if (bSucceeded && !HasUncommittedSaveData(FUniqueNetIdRepl())) bWorldDirty = false;
 		if (UServerSubsystem* CurrentServer = GetGameInstance()
 			? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
 		{

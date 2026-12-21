@@ -21,6 +21,8 @@
 namespace
 {
 	const FName TreasureChestSaveParticipant(TEXT("TreasureChest"));
+	/** 初始宝箱落盘连续失败上限，超过后移除幽灵存档并释放提交锁，等待下次运行重试。 */
+	constexpr int32 MaxInitialChestPersistRetries = 60;
 }
 
 FString UTreasureChestSubsystem::GetSaveOwnerKey(const FUniqueNetIdRepl& UserId) const
@@ -53,11 +55,24 @@ void UTreasureChestSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UTreasureChestSubsystem::Deinitialize()
 {
+	if (UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->OnServerStartGame.RemoveAll(this);
+		Server->OnServerQuitGame.RemoveAll(this);
+		Server->OnServerAutoSave.RemoveAll(this);
+	}
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(PendingOpenRecoveryTimer);
 		World->GetTimerManager().ClearTimer(PendingTransferRecoveryTimer);
+		for (TPair<FString, FTimerHandle>& Pair : InitialChestPersistRetryTimers)
+		{
+			World->GetTimerManager().ClearTimer(Pair.Value);
+		}
 	}
+	InitialChestPersistRetryTimers.Empty();
+	InitialChestPersistRetryCounts.Empty();
 	RegisteredChests.Empty();
 	PendingLoadPlayers.Empty();
 	CommittingChestIds.Empty();
@@ -116,6 +131,7 @@ void UTreasureChestSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 	ServerSubsystem->RegisterSaveParticipant(TreasureChestSaveParticipant);
 	ServerSubsystem->OnServerStartGame.AddDynamic(this, &UTreasureChestSubsystem::OnServerStartGame);
 	ServerSubsystem->OnServerQuitGame.AddDynamic(this, &UTreasureChestSubsystem::OnServerQuitGame);
+	ServerSubsystem->OnServerAutoSave.AddDynamic(this, &UTreasureChestSubsystem::OnServerAutoSave);
 }
 
 void UTreasureChestSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
@@ -140,15 +156,12 @@ void UTreasureChestSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 		const bool bSaveNotFound, UBaseSaveGame* InSaveGame)
 	{
 		bWorldLoadInProgress = false;
-		if (!bWasSuccessful)
+		if (!bWasSuccessful || !Cast<UTreasureChestSaveGame>(InSaveGame))
 		{
 			EnsureSaveGameAfterLoad(WorldSaveId, bWasSuccessful, bSaveNotFound);
 		}
-		else if (!Cast<UTreasureChestSaveGame>(InSaveGame) && !GetSaveGame<UTreasureChestSaveGame>(WorldSaveId))
-		{
-			InitSaveGame(WorldSaveId);
-		}
-		bWorldSaveReady = GetSaveGame<UTreasureChestSaveGame>(WorldSaveId) != nullptr;
+		bWorldSaveReady = bWasSuccessful && Cast<UTreasureChestSaveGame>(InSaveGame) != nullptr
+			&& GetSaveGame<UTreasureChestSaveGame>(WorldSaveId) != nullptr;
 		if (bWorldSaveReady)
 		{
 			Init(WorldSaveId);
@@ -175,7 +188,7 @@ void UTreasureChestSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 	}
 	ServerSaveGame(WorldSaveId, [this, UserId](const bool bSucceeded)
 	{
-		if (bSucceeded)
+		if (bSucceeded && !HasUncommittedSaveData(FUniqueNetIdRepl()))
 		{
 			bWorldDirty = false;
 		}
@@ -199,6 +212,24 @@ void UTreasureChestSubsystem::CompletePendingLoads(const bool bSucceeded)
 	{
 		ServerSubsystem->CompletePlayerLoad(Pair.Value, TreasureChestSaveParticipant, bSucceeded);
 	}
+}
+
+void UTreasureChestSubsystem::OnServerAutoSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid() || !bWorldSaveReady || !bWorldDirty) return;
+	if (!HasUncommittedSaveData(UserId)) bWorldDirty = false;
+}
+
+void UTreasureChestSubsystem::MarkWorldDirty()
+{
+	bWorldDirty = true;
+	MarkSaveDataChanged(FUniqueNetIdRepl());
+}
+
+void UTreasureChestSubsystem::OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId,
+	const bool bSucceeded)
+{
+	if (!UserId.IsValid() && bSucceeded && !HasUncommittedSaveData(UserId)) bWorldDirty = false;
 }
 
 void UTreasureChestSubsystem::GetTreasureRandomItems(UTreasureChestComponent* TreasureChest, TArray<FItemData>& Items)
@@ -230,7 +261,7 @@ void UTreasureChestSubsystem::SetChestData(const FTreasureChestData& TreasureChe
 			{
 				SaveGame->SetChestData(TreasureChestData);
 				RewardReadAuthorizedUsers.Remove(TreasureChestData.UniqueId);
-				bWorldDirty = true;
+				MarkWorldDirty();
 				Server_SaveSaveGame(WorldSaveId, SaveGame, Callback);
 				return;
 			}
@@ -308,6 +339,19 @@ void UTreasureChestSubsystem::InitializeChest(UTreasureChestComponent* TreasureC
 	PersistInitialChest(TreasureChest, ChestData);
 }
 
+void UTreasureChestSubsystem::ClearInitialChestPersistRetry(const FString& ChestId)
+{
+	if (FTimerHandle* Timer = InitialChestPersistRetryTimers.Find(ChestId))
+	{
+		if (UWorld* World = GetWorld())
+		{
+			World->GetTimerManager().ClearTimer(*Timer);
+		}
+		InitialChestPersistRetryTimers.Remove(ChestId);
+	}
+	InitialChestPersistRetryCounts.Remove(ChestId);
+}
+
 void UTreasureChestSubsystem::PersistInitialChest(UTreasureChestComponent* TreasureChest,
 	const FTreasureChestData& ChestData)
 {
@@ -329,8 +373,9 @@ void UTreasureChestSubsystem::PersistInitialChest(UTreasureChestComponent* Treas
 		if (bSaved)
 		{
 			Subsystem->CommittingChestIds.Remove(ChestData.UniqueId);
+			Subsystem->ClearInitialChestPersistRetry(ChestData.UniqueId);
 			if (UTreasureChestComponent* CurrentChest = WeakChest.Get())
-		{
+			{
 				CurrentChest->Server_Init(ChestData);
 			}
 			return;
@@ -344,16 +389,47 @@ void UTreasureChestSubsystem::PersistInitialChest(UTreasureChestComponent* Treas
 				CurrentSave->RemoveChestData(ChestData.UniqueId);
 			}
 			Subsystem->CommittingChestIds.Remove(ChestData.UniqueId);
+			Subsystem->ClearInitialChestPersistRetry(ChestData.UniqueId);
+			return;
+		}
+		const int32 RetryCount = Subsystem->InitialChestPersistRetryCounts.FindOrAdd(ChestData.UniqueId) + 1;
+		Subsystem->InitialChestPersistRetryCounts.Add(ChestData.UniqueId, RetryCount);
+		if (RetryCount >= MaxInitialChestPersistRetries)
+		{
+			// 有界重试耗尽：移除未落盘的幽灵存档并释放提交锁，不再重试，等待下次运行重建。
+			if (UTreasureChestSaveGame* CurrentSave =
+				Subsystem->GetSaveGame<UTreasureChestSaveGame>(FUniqueNetIdRepl()))
+			{
+				CurrentSave->RemoveChestData(ChestData.UniqueId);
+			}
+			Subsystem->CommittingChestIds.Remove(ChestData.UniqueId);
+			Subsystem->ClearInitialChestPersistRetry(ChestData.UniqueId);
+			UE_LOG(LogTemp, Error,
+				TEXT("世界宝箱初始存档连续 %d 次落盘失败，已移除幽灵存档并放弃重试。Chest=%s"),
+				RetryCount, *ChestData.UniqueId);
 			return;
 		}
 		// 保留同一份已随机/配置好的初始数据并延迟重试，禁止失败后重新随机。
 		if (UWorld* World = Subsystem->GetWorld())
 		{
-			FTimerHandle RetryHandle;
+			FTimerHandle& RetryHandle = Subsystem->InitialChestPersistRetryTimers.FindOrAdd(ChestData.UniqueId);
+			World->GetTimerManager().ClearTimer(RetryHandle);
 			World->GetTimerManager().SetTimer(RetryHandle,
 				FTimerDelegate::CreateWeakLambda(Subsystem, [Subsystem, WeakChest, ChestData]()
 				{
-					if (WeakChest.IsValid()) Subsystem->PersistInitialChest(WeakChest.Get(), ChestData);
+					if (WeakChest.IsValid())
+					{
+						Subsystem->PersistInitialChest(WeakChest.Get(), ChestData);
+						return;
+					}
+					// 定时器等待期间 Actor 已销毁：移除幽灵存档、释放提交锁并清理重试运行态。
+					if (UTreasureChestSaveGame* CurrentSave =
+						Subsystem->GetSaveGame<UTreasureChestSaveGame>(FUniqueNetIdRepl()))
+					{
+						CurrentSave->RemoveChestData(ChestData.UniqueId);
+					}
+					Subsystem->CommittingChestIds.Remove(ChestData.UniqueId);
+					Subsystem->ClearInitialChestPersistRetry(ChestData.UniqueId);
 				}), 1.0f, false);
 		}
 	});
@@ -491,7 +567,7 @@ bool UTreasureChestSubsystem::Server_RemoveChest(const FString& UniqueId)
 	RegisteredChests.Remove(UniqueId);
 	RewardReadAuthorizedUsers.Remove(UniqueId);
 	SaveGame->RemoveChestData(UniqueId);
-	bWorldDirty = true;
+	MarkWorldDirty();
 	CommittingChestIds.Add(UniqueId);
 	const TWeakObjectPtr<UTreasureChestSubsystem> WeakThis(this);
 	Server_SaveSaveGame(WorldSaveId, SaveGame,

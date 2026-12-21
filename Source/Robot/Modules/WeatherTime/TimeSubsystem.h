@@ -71,6 +71,9 @@ class ROBOT_API UTimeSubsystem : public USaveGameSubsystem
 	void OnServerStartGame(const FUniqueNetIdRepl& UserId);
 	UFUNCTION()
 	void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
+	UFUNCTION()
+	void OnServerAutoSave(const FUniqueNetIdRepl& UserId);
+	virtual void OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId, bool bSucceeded) override;
 
 protected:
 	virtual FString GetSaveOwnerKey(const FUniqueNetIdRepl& UserId) const override;

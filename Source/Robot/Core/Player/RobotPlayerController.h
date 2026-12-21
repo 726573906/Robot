@@ -213,6 +213,12 @@ public:
 	UFUNCTION(BlueprintCallable, Category="Robot|Prompt")
 	void NotifyClientPrompt(FName Code, const FText& Message,
 		ERobotPromptSeverity Severity = ERobotPromptSeverity::Error, int32 RequestId = -1);
+	/** 存档异常后明确确认创建新档；只有新档异步写入成功并完成内存基线校验才允许进入世界。 */
+	UFUNCTION(BlueprintCallable, Server, Reliable, Category="SaveGame|Recovery")
+	void Req_ConfirmCreateNewSave();
+	/** 存档异常后取消恢复；原存档不会被修改，本次进入结束。 */
+	UFUNCTION(BlueprintCallable, Server, Reliable, Category="SaveGame|Recovery")
+	void Req_CancelSaveRecovery();
 
 	/** 正式客户端入口：先根据已复制状态预检查，再向服务器发送请求。 */
 	UFUNCTION(BlueprintCallable, Category="Storage|Request")

@@ -51,12 +51,8 @@ void UPlantingSubsystem::OnServerStartGame(const FUniqueNetIdRepl& U)
 		UPlantingSubsystem* Self = WeakThis.Get();
 		if (!Self) return;
 		Self->bLoading = false;
-		if ((!Ok || !Cast<UPlantingSaveGame>(O))
-			&& !Self->GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl()))
-		{
-			Self->InitSaveGame(FUniqueNetIdRepl());
-		}
-		Self->bReady = Self->GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl()) != nullptr;
+		Self->bReady = Ok && Cast<UPlantingSaveGame>(O) != nullptr
+			&& Self->GetSaveGame<UPlantingSaveGame>(FUniqueNetIdRepl()) != nullptr;
 		const TArray<TWeakObjectPtr<UPlantingBuildingComponent>> PP = Self->PendingPlanters;
 		const TArray<TWeakObjectPtr<USeedHybridBuildingComponent>> PH = Self->PendingHybridizers;
 		Self->PendingPlanters.Reset();

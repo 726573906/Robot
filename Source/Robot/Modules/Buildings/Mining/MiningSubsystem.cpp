@@ -17,6 +17,9 @@ namespace
 {
 	const FName MiningSaveParticipant(TEXT("Mining"));
 
+	/** 各类 1 秒重试的统一上限；耗尽后释放运行态锁并保留持久化状态等待下次登录。 */
+	constexpr int32 MaxMiningRetryAttempts = 60;
+
 	/** 与建筑和合成一致的服务器世界运行时间；服务器离线期间不推进生产。 */
 	int64 GetMiningNow(const UGameInstance* GameInstance)
 	{
@@ -45,6 +48,7 @@ void UMiningSubsystem::Deinitialize()
 		Server->OnServerQuitGame.RemoveAll(this);
 		Server->OnServerPlayerReady.RemoveAll(this);
 	}
+	ClearAllMiningRetries();
 	RegisteredComponents.Reset();
 	PendingComponents.Reset();
 	PendingLoadPlayers.Reset();
@@ -54,6 +58,38 @@ void UMiningSubsystem::Deinitialize()
 	bRemovalFinalizationInFlight = false;
 	bWorldRemovalReconciled = false;
 	Super::Deinitialize();
+}
+
+int32 UMiningSubsystem::NextMiningRetryCount(const FString& Key)
+{
+	int32& Count = RetryCounts.FindOrAdd(Key);
+	return ++Count;
+}
+
+void UMiningSubsystem::ClearMiningRetry(const FString& Key)
+{
+	if (FTimerHandle* Timer = RetryTimers.Find(Key))
+	{
+		if (UWorld* World = GetWorld())
+		{
+			World->GetTimerManager().ClearTimer(*Timer);
+		}
+		RetryTimers.Remove(Key);
+	}
+	RetryCounts.Remove(Key);
+}
+
+void UMiningSubsystem::ClearAllMiningRetries()
+{
+	if (UWorld* World = GetWorld())
+	{
+		for (TPair<FString, FTimerHandle>& Pair : RetryTimers)
+		{
+			World->GetTimerManager().ClearTimer(Pair.Value);
+		}
+	}
+	RetryTimers.Reset();
+	RetryCounts.Reset();
 }
 
 FString UMiningSubsystem::GetSaveOwnerKey(const FUniqueNetIdRepl& UserId) const
@@ -91,6 +127,8 @@ void UMiningSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 void UMiningSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
 	if (!UserId.IsValid()) return;
+	// 新一轮登录为有界重试提供新预算；上一会话超限后保留的持久化状态在这里继续收敛。
+	ClearAllMiningRetries();
 	PendingLoadPlayers.Add(RobotPlayerIdentity::MakeKey(UserId), UserId);
 	if (bWorldSaveReady)
 	{
@@ -103,11 +141,8 @@ void UMiningSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 	Server_LoadSaveGame(WorldSaveId, [this, WorldSaveId](const bool bLoaded, UBaseSaveGame* SaveObject)
 	{
 		bWorldLoadInProgress = false;
-		if (!bLoaded || !Cast<UMiningSaveGame>(SaveObject))
-		{
-			if (!GetSaveGame<UMiningSaveGame>(WorldSaveId)) InitSaveGame(WorldSaveId);
-		}
-		bWorldSaveReady = GetSaveGame<UMiningSaveGame>(WorldSaveId) != nullptr;
+		bWorldSaveReady = bLoaded && Cast<UMiningSaveGame>(SaveObject) != nullptr
+			&& GetSaveGame<UMiningSaveGame>(WorldSaveId) != nullptr;
 		if (bWorldSaveReady)
 		{
 			RegisterPendingComponents();
@@ -227,6 +262,7 @@ void UMiningSubsystem::RegisterMiningComponent(UMiningBuildingComponent* Compone
 			if (!Subsystem) return;
 			Subsystem->PendingStateSaveIds.Remove(BuildingId);
 			UMiningSaveGame* CurrentSave = Subsystem->GetSaveGame<UMiningSaveGame>(FUniqueNetIdRepl());
+			const FString RegisterRetryKey = FString::Printf(TEXT("Register_%s"), *BuildingId);
 			if (!bSaved || !CurrentSave)
 			{
 				if (CurrentSave) CurrentSave->Buildings.Remove(BuildingId);
@@ -234,9 +270,20 @@ void UMiningSubsystem::RegisterMiningComponent(UMiningBuildingComponent* Compone
 				if (WeakComponent.IsValid())
 				{
 					Subsystem->PendingComponents.Add(WeakComponent);
+					if (Subsystem->NextMiningRetryCount(RegisterRetryKey) >= MaxMiningRetryAttempts)
+					{
+						// 达到上限：释放运行态注册锁，持久化状态保留，等待下次登录重试。
+						Subsystem->PendingComponents.Remove(WeakComponent);
+						Subsystem->ClearMiningRetry(RegisterRetryKey);
+						UE_LOG(LogRobot, Error,
+							TEXT("矿机初始状态落盘连续 %d 次失败，已放弃本次注册等待下次登录。BuildingUniqueId=%s"),
+							MaxMiningRetryAttempts, *BuildingId);
+						return;
+					}
 					if (UWorld* World = Subsystem->GetWorld())
 					{
-						FTimerHandle RetryHandle;
+						FTimerHandle& RetryHandle = Subsystem->RetryTimers.FindOrAdd(RegisterRetryKey);
+						World->GetTimerManager().ClearTimer(RetryHandle);
 						World->GetTimerManager().SetTimer(RetryHandle,
 							FTimerDelegate::CreateWeakLambda(Subsystem,
 								[Subsystem]() { Subsystem->RegisterPendingComponents(); }), 1.0f, false);
@@ -244,6 +291,7 @@ void UMiningSubsystem::RegisterMiningComponent(UMiningBuildingComponent* Compone
 				}
 				return;
 			}
+			Subsystem->ClearMiningRetry(RegisterRetryKey);
 			const FMiningBuildingState* PersistedState = CurrentSave->Buildings.Find(BuildingId);
 			UMiningBuildingComponent* CurrentComponent = WeakComponent.Get();
 			if (!PersistedState || !CurrentComponent) return;
@@ -339,6 +387,7 @@ void UMiningSubsystem::PersistPendingRemovalMarker(const FString& BuildingUnique
 			return;
 		}
 		Subsystem->PreparingRemovalIds.Remove(BuildingUniqueId);
+		Subsystem->ClearMiningRetry(FString::Printf(TEXT("RemovalMarker_%s"), *BuildingUniqueId));
 		Subsystem->bWorldRemovalReconciled = false;
 		Subsystem->ScheduleRemovalReconciliationRetry();
 	});
@@ -347,7 +396,19 @@ void UMiningSubsystem::PersistPendingRemovalMarker(const FString& BuildingUnique
 void UMiningSubsystem::SchedulePendingRemovalMarkerRetry(const FString& BuildingUniqueId)
 {
 	if (!GetWorld() || BuildingUniqueId.IsEmpty()) return;
-	FTimerHandle RetryHandle;
+	const FString RetryKey = FString::Printf(TEXT("RemovalMarker_%s"), *BuildingUniqueId);
+	if (NextMiningRetryCount(RetryKey) >= MaxMiningRetryAttempts)
+	{
+		// 达到上限：释放运行态拆除锁，拆除标记仍留在存档快照中，等待下次登录继续处理。
+		PreparingRemovalIds.Remove(BuildingUniqueId);
+		ClearMiningRetry(RetryKey);
+		UE_LOG(LogRobot, Error,
+			TEXT("矿机拆除标记落盘连续 %d 次失败，已释放运行态锁等待下次登录。BuildingUniqueId=%s"),
+			MaxMiningRetryAttempts, *BuildingUniqueId);
+		return;
+	}
+	FTimerHandle& RetryHandle = RetryTimers.FindOrAdd(RetryKey);
+	GetWorld()->GetTimerManager().ClearTimer(RetryHandle);
 	GetWorld()->GetTimerManager().SetTimer(RetryHandle, FTimerDelegate::CreateWeakLambda(this,
 		[this, BuildingUniqueId]()
 	{
@@ -361,7 +422,18 @@ void UMiningSubsystem::SchedulePendingRemovalMarkerRetry(const FString& Building
 void UMiningSubsystem::SchedulePendingRemovalFinalizationRetry()
 {
 	if (!GetWorld()) return;
-	FTimerHandle RetryHandle;
+	const FString RetryKey(TEXT("RemovalFinalization"));
+	if (NextMiningRetryCount(RetryKey) >= MaxMiningRetryAttempts)
+	{
+		// 达到上限：拆除状态已回滚进存档快照，释放重试等待下次登录继续收敛。
+		ClearMiningRetry(RetryKey);
+		UE_LOG(LogRobot, Error,
+			TEXT("矿机拆除最终落盘连续 %d 次失败，已保留持久化状态等待下次登录。"),
+			MaxMiningRetryAttempts);
+		return;
+	}
+	FTimerHandle& RetryHandle = RetryTimers.FindOrAdd(RetryKey);
+	GetWorld()->GetTimerManager().ClearTimer(RetryHandle);
 	GetWorld()->GetTimerManager().SetTimer(RetryHandle, FTimerDelegate::CreateWeakLambda(this,
 		[this]()
 	{
@@ -372,7 +444,19 @@ void UMiningSubsystem::SchedulePendingRemovalFinalizationRetry()
 void UMiningSubsystem::ScheduleRemovalReconciliationRetry()
 {
 	if (!GetWorld()) return;
-	FTimerHandle RetryHandle;
+	const FString RetryKey(TEXT("RemovalReconciliation"));
+	if (NextMiningRetryCount(RetryKey) >= MaxMiningRetryAttempts)
+	{
+		// 达到上限：bWorldRemovalReconciled 保持 false，下次登录的 OnServerPlayerReady 会重新核对；
+		// 这里只停止本会话的 1 秒轮询，释放定时器运行态。
+		ClearMiningRetry(RetryKey);
+		UE_LOG(LogRobot, Error,
+			TEXT("矿机拆除状态核对连续 %d 次失败，已停止本会话重试等待下次登录。"),
+			MaxMiningRetryAttempts);
+		return;
+	}
+	FTimerHandle& RetryHandle = RetryTimers.FindOrAdd(RetryKey);
+	GetWorld()->GetTimerManager().ClearTimer(RetryHandle);
 	GetWorld()->GetTimerManager().SetTimer(RetryHandle, FTimerDelegate::CreateWeakLambda(this,
 		[this]()
 	{
@@ -404,7 +488,12 @@ void UMiningSubsystem::Server_TryFinalizePendingRemovals()
 			RemovedStates.Add(BuildingUniqueId, *State);
 		}
 	}
-	if (RemovalIds.IsEmpty()) return;
+	if (RemovalIds.IsEmpty())
+	{
+		// 没有待清理项即视为最终删除流程已收敛，重置重试预算。
+		ClearMiningRetry(TEXT("RemovalFinalization"));
+		return;
+	}
 	for (const FString& BuildingUniqueId : RemovalIds)
 	{
 		RegisteredComponents.Remove(BuildingUniqueId);
@@ -435,6 +524,7 @@ void UMiningSubsystem::Server_TryFinalizePendingRemovals()
 			Subsystem->SchedulePendingRemovalFinalizationRetry();
 			return;
 		}
+		Subsystem->ClearMiningRetry(TEXT("RemovalFinalization"));
 		Subsystem->Server_TryFinalizePendingRemovals();
 	});
 }
@@ -499,6 +589,10 @@ void UMiningSubsystem::Server_ReconcileRemovedBuildings()
 			bWorldRemovalReconciled = false;
 			ScheduleRemovalReconciliationRetry();
 		}
+		else
+		{
+			ClearMiningRetry(TEXT("RemovalReconciliation"));
+		}
 		return;
 	}
 	bRemovalFinalizationInFlight = true;
@@ -529,6 +623,10 @@ void UMiningSubsystem::Server_ReconcileRemovedBuildings()
 		{
 			Subsystem->bWorldRemovalReconciled = false;
 			Subsystem->ScheduleRemovalReconciliationRetry();
+		}
+		else
+		{
+			Subsystem->ClearMiningRetry(TEXT("RemovalReconciliation"));
 		}
 	});
 }

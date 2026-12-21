@@ -41,6 +41,12 @@ void UMonsterSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UMonsterSubsystem::Deinitialize()
 {
+	if (UServerSubsystem* Server = GetGameInstance() ? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->OnServerStartGame.RemoveAll(this);
+		Server->OnServerQuitGame.RemoveAll(this);
+		Server->OnServerAutoSave.RemoveAll(this);
+	}
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(RespawnTickTimer);
@@ -84,12 +90,22 @@ TSubclassOf<UBaseSaveGame> UMonsterSubsystem::GetSaveGameClass()
 	return UMonsterWorldSaveGame::StaticClass();
 }
 
+bool UMonsterSubsystem::PrepareDataForUnifiedSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid() || !bWorldDirty) return true;
+	if (!bWorldSaveReady || !IsServerWorld(GetWorld())) return false;
+	if (!PrepareMonsterWorldState()) return false;
+	AutoSavePreparedWorldRevision = WorldDataRevision;
+	return true;
+}
+
 void UMonsterSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 {
 	UServerSubsystem* Server = Collection.InitializeDependency<UServerSubsystem>();
 	Server->RegisterSaveParticipant(MonsterWorldSaveParticipant);
 	Server->OnServerStartGame.AddDynamic(this, &UMonsterSubsystem::OnServerStartGame);
 	Server->OnServerQuitGame.AddDynamic(this, &UMonsterSubsystem::OnServerQuitGame);
+	Server->OnServerAutoSave.AddDynamic(this, &UMonsterSubsystem::OnServerAutoSave);
 }
 
 void UMonsterSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
@@ -115,8 +131,8 @@ void UMonsterSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 		{
 			if (const UMonsterWorldSaveGame* Loaded = Cast<UMonsterWorldSaveGame>(SaveGame)) RuntimeSaveData = Loaded->Spawns;
 		}
-		if (!bSucceeded || !Cast<UMonsterWorldSaveGame>(SaveGame)) InitSaveGame(FUniqueNetIdRepl());
-		bWorldSaveReady = GetSaveGame<UMonsterWorldSaveGame>(FUniqueNetIdRepl()) != nullptr;
+		bWorldSaveReady = bSucceeded && Cast<UMonsterWorldSaveGame>(SaveGame) != nullptr
+			&& GetSaveGame<UMonsterWorldSaveGame>(FUniqueNetIdRepl()) != nullptr;
 		if (bWorldSaveReady)
 		{
 			InitializeConfiguredSpawns();
@@ -189,20 +205,45 @@ void UMonsterSubsystem::InitializeConfiguredSpawns()
 
 void UMonsterSubsystem::ConfigurePeriodicSave()
 {
-	UWorld* World = GetWorld();
-	const UMonsterSettings* Settings = UMonsterSettings::Get();
-	if (!World || !Settings) return;
-	World->GetTimerManager().ClearTimer(PeriodicSaveTimer);
-	if (Settings->WorldSaveIntervalSeconds > UE_KINDA_SMALL_NUMBER)
-	{
-		World->GetTimerManager().SetTimer(PeriodicSaveTimer, this,
-			&UMonsterSubsystem::PeriodicSaveTick, Settings->WorldSaveIntervalSeconds, true);
-	}
+	// 自动保存由 UServerSubsystem 统一调度，不再由怪物模块创建周期定时器。
+	if (UWorld* World = GetWorld()) World->GetTimerManager().ClearTimer(PeriodicSaveTimer);
 }
 
 void UMonsterSubsystem::PeriodicSaveTick()
 {
-	if (bWorldSaveReady && IsServerWorld(GetWorld())) Server_SaveMonsterWorldState();
+	// 兼容旧调用点，禁止怪物模块自行写盘；统一转发给服务器调度器。
+	if (UServerSubsystem* ServerSubsystem = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		ServerSubsystem->RequestAutoSaveAll();
+	}
+}
+
+void UMonsterSubsystem::OnServerAutoSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid() || !bWorldSaveReady || !IsServerWorld(GetWorld()) || !bWorldDirty) return;
+	if (!HasUncommittedSaveData(UserId))
+	{
+		bWorldDirty = false;
+		return;
+	}
+	// 真正的运行态复制由统一门面紧接着调用 PrepareDataForUnifiedSave 完成。
+}
+
+void UMonsterSubsystem::OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId,
+	const bool bSucceeded)
+{
+	if (!UserId.IsValid() && bSucceeded && !HasUncommittedSaveData(UserId))
+	{
+		if (AutoSavePreparedWorldRevision == WorldDataRevision)
+		{
+			bWorldDirty = false;
+		}
+		else
+		{
+			MarkSaveDataChanged(UserId);
+		}
+	}
 }
 
 const FMonsterSpawnDefinition* UMonsterSubsystem::FindSpawn(const FName SpawnId) const
@@ -260,7 +301,7 @@ void UMonsterSubsystem::SpawnConfiguredMonster(const FMonsterSpawnDefinition& Sp
 	{
 		Monster->GetMonsterAttributes()->GetCurrentAttributeSnapshot(RuntimeData.CurrentAttributes);
 	}
-	bWorldDirty = true;
+	MarkWorldDirty();
 	OnMonsterSpawnStateChanged.Broadcast(Spawn.SpawnId);
 }
 
@@ -347,7 +388,7 @@ void UMonsterSubsystem::ScheduleRespawn(const FMonsterSpawnDefinition& Spawn, co
 	RuntimeSaveData[Spawn.SpawnId].MonsterId = Spawn.MonsterId;
 	RuntimeSaveData[Spawn.SpawnId].bAlive = false;
 	RuntimeSaveData[Spawn.SpawnId].NextRespawnUnixSeconds = RespawnUnixSeconds;
-	bWorldDirty = true;
+	MarkWorldDirty();
 }
 
 void UMonsterSubsystem::TickRespawns()
@@ -418,6 +459,17 @@ bool UMonsterSubsystem::Server_ForceRespawnMonster(const FName SpawnId)
 
 bool UMonsterSubsystem::Server_SaveMonsterWorldState()
 {
+	if (!PrepareMonsterWorldState()) return false;
+	const uint64 SavedWorldRevision = WorldDataRevision;
+	ServerSaveGame(FUniqueNetIdRepl(), [this, SavedWorldRevision](const bool bSucceeded)
+	{
+		if (bSucceeded && WorldDataRevision == SavedWorldRevision) bWorldDirty = false;
+	});
+	return true;
+}
+
+bool UMonsterSubsystem::PrepareMonsterWorldState()
+{
 	if (!IsServerWorld(GetWorld()) || !bWorldSaveReady) return false;
 	for (const TPair<FName, TWeakObjectPtr<AMonsterCharacter>>& Pair : ActiveMonsters)
 	{
@@ -436,12 +488,14 @@ bool UMonsterSubsystem::Server_SaveMonsterWorldState()
 	{
 		return false;
 	}
-	bWorldDirty = true;
-	ServerSaveGame(FUniqueNetIdRepl(), [this](const bool bSucceeded)
-	{
-		if (bSucceeded) bWorldDirty = false;
-	});
 	return true;
+}
+
+void UMonsterSubsystem::MarkWorldDirty()
+{
+	++WorldDataRevision;
+	bWorldDirty = true;
+	MarkSaveDataChanged(FUniqueNetIdRepl());
 }
 
 void UMonsterSubsystem::SaveSnapshotForMonster(AMonsterCharacter* Monster, const bool bAlive,
@@ -488,7 +542,7 @@ void UMonsterSubsystem::NotifyMonsterDied(AMonsterCharacter* Monster)
 		}
 		ScheduleRespawn(*Spawn, RespawnAt);
 	}
-	bWorldDirty = true;
+	MarkWorldDirty();
 	Server_SaveMonsterWorldState();
 	OnMonsterSpawnStateChanged.Broadcast(Monster->GetSpawnId());
 }
@@ -497,7 +551,7 @@ void UMonsterSubsystem::NotifyMonsterAttributesChanged(AMonsterCharacter* Monste
 {
 	if (!IsServerWorld(GetWorld()) || !Monster || Monster->GetMonsterId().IsNone()) return;
 	SaveSnapshotForMonster(Monster, !Monster->GetMonsterAttributes()->IsDead(), 0);
-	bWorldDirty = true;
+	MarkWorldDirty();
 }
 
 void UMonsterSubsystem::NotifyMonsterRemoved(AMonsterCharacter* Monster, const EEndPlayReason::Type EndPlayReason)
@@ -586,7 +640,7 @@ void UMonsterSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 	}
 	Server_SaveSaveGame(FUniqueNetIdRepl(), SaveGame, [this, UserId](const bool bSucceeded)
 	{
-		if (bSucceeded) bWorldDirty = false;
+		if (bSucceeded && !HasUncommittedSaveData(FUniqueNetIdRepl())) bWorldDirty = false;
 		if (UServerSubsystem* CurrentServer = GetGameInstance()
 			? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
 		{

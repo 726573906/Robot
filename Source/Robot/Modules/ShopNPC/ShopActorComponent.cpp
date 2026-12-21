@@ -947,14 +947,14 @@ void UShopSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 {
 	Server_LoadSaveGame(UserId, [this, UserId](const bool bSucceeded, const bool bSaveNotFound, UBaseSaveGame* SaveGame)
 	{
-		if (!bSucceeded)
+		if (!bSucceeded || !Cast<UShopSaveGame>(SaveGame))
 		{
-			// 区分首次运行与损坏文件：损坏文件先隔离再建空存档，避免空档覆盖原文件。
 			EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
-		}
-		else if (!Cast<UShopSaveGame>(SaveGame) && !GetSaveGame<UShopSaveGame>(UserId))
-		{
-			InitSaveGame(UserId);
+			if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+			{
+				Server->CompletePlayerLoad(UserId, ShopSaveParticipant, false);
+			}
+			return;
 		}
 		PendingLoadUsers.Add(RobotPlayerIdentity::MakeKey(UserId), UserId);
 		TryCompletePendingLoads();
@@ -1014,17 +1014,23 @@ void UShopSubsystem::TryCompletePendingLoads()
 
 void UShopSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 {
+	const TWeakObjectPtr<UShopSubsystem> WeakThis(this);
+	if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+	{
+		Server->DeferUntilPlayerOffline(UserId, [WeakThis, UserId]()
+		{
+			UShopSubsystem* Subsystem = WeakThis.Get();
+			if (!Subsystem) return;
+			const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
+			Subsystem->DailyRefreshUsers.Remove(UserKey);
+			for (auto It = Subsystem->RefreshedDailyShopKeys.CreateIterator(); It; ++It)
+			{
+				if (It->StartsWith(UserKey + TEXT("|"))) It.RemoveCurrent();
+			}
+		});
+	}
 	ServerSaveGame(UserId, [this, UserId](const bool bSucceeded)
 	{
-		const FString UserKey = RobotPlayerIdentity::MakeKey(UserId);
-		DailyRefreshUsers.Remove(UserKey);
-		for (auto It = RefreshedDailyShopKeys.CreateIterator(); It; ++It)
-		{
-			if (It->StartsWith(UserKey + TEXT("|")))
-			{
-				It.RemoveCurrent();
-			}
-		}
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
 			ServerSubsystem->CompletePlayerSave(UserId, ShopSaveParticipant, bSucceeded);

@@ -7,9 +7,10 @@ IMPLEMENT_PRIMARY_GAME_MODULE( FDefaultGameModuleImpl, Robot, "Robot" );
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Engine/GameInstance.h"
 #include "Misc/AutomationTest.h"
 #include "Robot/Core/SaveGame/BaseSaveGame.h"
-#include "Robot/Core/SaveGame/SaveGamePersistenceRules.h"
+#include "Robot/Core/SaveGame/SaveGameSubsystem.h"
 #include "Robot/Modules/Buildings/SaveGame/BuildingDataSaveGame.h"
 #include "Robot/Modules/Pet/SaveGame/PetSaveGame.h"
 #include "Robot/Modules/Chest/Data/TreasureChestSaveGame.h"
@@ -47,43 +48,72 @@ bool FRobotBaseSaveValidationTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRobotSavePersistenceRulesTest,
-	"Robot.Cpp.SaveGame.PersistenceRules",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRobotSaveChangeStateTest,
+	"Robot.Cpp.SaveGame.ChangeState",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FRobotSavePersistenceRulesTest::RunTest(const FString& Parameters)
+bool FRobotSaveChangeStateTest::RunTest(const FString& Parameters)
 {
-	using namespace RobotSavePersistenceRules;
-	TestEqual(TEXT("missing cloud file is explicit"),
-		ClassifyCloudReadOutcome(false, false, false), ECloudReadOutcome::NotFound);
-	TestEqual(TEXT("listed cloud read failure is retryable"),
-		ClassifyCloudReadOutcome(false, false, true), ECloudReadOutcome::NetworkFailure);
-	TestEqual(TEXT("two changed branches require conflict"),
-		NextStateAfterRead(ECloudReadOutcome::Success, true, true),
-		ESaveCloudSyncState::ConflictPending);
-	TestEqual(TEXT("not found permits local upload"),
-		NextStateAfterRead(ECloudReadOutcome::NotFound, true, false),
-		ESaveCloudSyncState::Uploading);
-	TestTrue(TEXT("backoff increases"), GetBackoffSeconds(3) > GetBackoffSeconds(1));
+	FRobotSaveSlotState State;
+	TestFalse(TEXT("Fresh state has no uncommitted data"), State.HasUncommittedData());
+	TestFalse(TEXT("Fresh state does not need a snapshot"), State.NeedsNewSnapshot());
 
-	FRobotCloudSyncSnapshot Source;
-	Source.State = ESaveCloudSyncState::ConflictPending;
-	Source.LastReadOutcome = ECloudReadOutcome::Success;
-	Source.RequestId = 42;
-	Source.RetryCount = 3;
-	Source.NextRetryUnixSeconds = 12345;
-	Source.Data = {1, 2, 3};
-	Source.SecondaryData = {4, 5, 6};
-	TArray<uint8> Serialized;
-	TestTrue(TEXT("state serializes"), SerializeSnapshot(Source, Serialized));
-	FRobotCloudSyncSnapshot RoundTrip;
-	TestTrue(TEXT("state deserializes"), DeserializeSnapshot(Serialized, RoundTrip));
-	TestEqual(TEXT("request id survives"), RoundTrip.RequestId, Source.RequestId);
-	TestTrue(TEXT("primary branch survives"), AreBranchesIdentical(RoundTrip.Data, Source.Data));
-	TestTrue(TEXT("secondary branch survives"),
-		AreBranchesIdentical(RoundTrip.SecondaryData, Source.SecondaryData));
-	Serialized.Last() ^= 0xff;
-	TestFalse(TEXT("state checksum detects corruption"), DeserializeSnapshot(Serialized, RoundTrip));
+	State.RecordBusinessChange();
+	TestTrue(TEXT("Business change requests a snapshot"), State.NeedsNewSnapshot());
+	const uint64 FirstSerial = State.SaveDataChangeSerial;
+	State.ActiveSnapshotChangeSerial = FirstSerial;
+	State.BeginSavingSnapshot();
+	TestTrue(TEXT("Saving state remains uncommitted until verified"), State.HasUncommittedData());
+	TestFalse(TEXT("Unchanged in-flight data does not queue a duplicate snapshot"), State.NeedsNewSnapshot());
+
+	State.RecordBusinessChange();
+	TestTrue(TEXT("Change during save requires a newer snapshot"), State.NeedsNewSnapshot());
+	TestTrue(TEXT("Old snapshot cannot clear a newer change"), State.CompleteSuccessfulSnapshot(true));
+	TestTrue(TEXT("Newer change remains pending"), State.NeedsNewSnapshot());
+
+	State.ActiveSnapshotChangeSerial = State.SaveDataChangeSerial;
+	State.BeginSavingSnapshot();
+	TestFalse(TEXT("Matching snapshot can commit cleanly"), State.CompleteSuccessfulSnapshot(true));
+	TestFalse(TEXT("Verified matching snapshot becomes clean"), State.HasUncommittedData());
+
+	State.MarkSnapshotFailed();
+	TestTrue(TEXT("Failed snapshot remains pending for the next save event"), State.NeedsNewSnapshot());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRobotSaveCommitBaselineTest,
+	"Robot.Cpp.SaveGame.CommitBaseline",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRobotSaveCommitBaselineTest::RunTest(const FString& Parameters)
+{
+	UGameInstance* GameInstance = NewObject<UGameInstance>(GetTransientPackage());
+	USaveGameSubsystem* Subsystem = NewObject<USaveGameSubsystem>(GameInstance);
+	UBaseSaveGame* Working = NewObject<UBaseSaveGame>();
+	Working->PlayerAccountId = TEXT("11111111-1111-1111-1111-111111111111");
+	Working->SaveRevision = 4;
+	Working->SavedAtUnixSeconds = 100;
+	Working->LastWriterDeviceId = TEXT("WorkingDevice");
+	TestTrue(TEXT("Working hash can be generated"), Working->RefreshIntegrityHash());
+
+	UBaseSaveGame* Persisted = DuplicateObject<UBaseSaveGame>(Working, GetTransientPackage());
+	Persisted->SaveRevision = 5;
+	Persisted->SavedAtUnixSeconds = 200;
+	Persisted->LastWriterDeviceId = TEXT("PersistedDevice");
+	TestTrue(TEXT("Persisted hash can be generated"), Persisted->RefreshIntegrityHash());
+
+	TestTrue(TEXT("Persisted metadata can be applied"),
+		Subsystem->ApplyPersistedMetadata(Working, Persisted, false));
+	TestEqual(TEXT("Working revision is synchronized after commit"), Working->SaveRevision, Persisted->SaveRevision);
+	TestEqual(TEXT("Working device metadata is synchronized after commit"),
+		Working->LastWriterDeviceId, Persisted->LastWriterDeviceId);
+
+	Working->PlayerAccountId = TEXT("22222222-2222-2222-2222-222222222222");
+	TestTrue(TEXT("Changed working object keeps the persisted revision baseline"),
+		Subsystem->ApplyPersistedMetadata(Working, Persisted, true));
+	TestEqual(TEXT("Working revision is synchronized"), Working->SaveRevision, Persisted->SaveRevision);
+	TestTrue(TEXT("Changed working object receives a valid hash"), Working->HasValidIntegrityHash());
+
 	return true;
 }
 

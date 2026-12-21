@@ -157,6 +157,7 @@ void UBuildingManagerSubsystem::Deinitialize()
 		{
 			Server->OnServerStartGame.RemoveAll(this);
 			Server->OnServerQuitGame.RemoveAll(this);
+			Server->OnServerAutoSave.RemoveAll(this);
 		}
 	}
 	OnBuildingCompleted.Clear();
@@ -192,6 +193,7 @@ void UBuildingManagerSubsystem::BindServer(FSubsystemCollectionBase& Collection)
 	ServerSubsystem->RegisterSaveParticipant(BuildingSaveParticipant);
 	ServerSubsystem->OnServerStartGame.AddDynamic(this, &UBuildingManagerSubsystem::OnServerStartGame);
 	ServerSubsystem->OnServerQuitGame.AddDynamic(this, &UBuildingManagerSubsystem::OnServerQuitGame);
+	ServerSubsystem->OnServerAutoSave.AddDynamic(this, &UBuildingManagerSubsystem::OnServerAutoSave);
 }
 
 FString UBuildingManagerSubsystem::GetSlotName() const
@@ -202,6 +204,22 @@ FString UBuildingManagerSubsystem::GetSlotName() const
 TSubclassOf<UBaseSaveGame> UBuildingManagerSubsystem::GetSaveGameClass()
 {
 	return UBuildingDataSaveGame::StaticClass();
+}
+
+bool UBuildingManagerSubsystem::CanParticipateInUnifiedAutoSave(const FUniqueNetIdRepl& UserId) const
+{
+	return !UserId.IsValid() && bBuildingsInitialized && bWorldDirty
+		&& ActiveBuildingTransactions.IsEmpty()
+		&& ActiveBuildingDestructions.IsEmpty()
+		&& ActiveBuildingRepairTransactions.IsEmpty();
+}
+
+bool UBuildingManagerSubsystem::PrepareDataForUnifiedSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid() || !bWorldDirty) return true;
+	if (!CanParticipateInUnifiedAutoSave(UserId)) return false;
+	PrepareBuildingsForAutoSave();
+	return AutoSavePreparedWorldRevision == WorldDataRevision;
 }
 
 void UBuildingManagerSubsystem::Init(const FUniqueNetIdRepl& UserId)
@@ -284,13 +302,11 @@ void UBuildingManagerSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId
 	Server_LoadSaveGame(WorldSaveId, [this, UserId, WorldSaveId](const bool bWasSuccessful,
 		const bool bSaveNotFound, UBaseSaveGame* InSaveGame)
 	{
-		if (!bWasSuccessful)
+		if (!bWasSuccessful || !Cast<UBuildingDataSaveGame>(InSaveGame))
 		{
 			EnsureSaveGameAfterLoad(WorldSaveId, bWasSuccessful, bSaveNotFound);
-		}
-		else if (!Cast<UBuildingDataSaveGame>(InSaveGame) && !GetSaveGame<UBuildingDataSaveGame>(WorldSaveId))
-		{
-			InitSaveGame(WorldSaveId);
+			CompleteBuildingLoad(UserId, false);
+			return;
 		}
 		if (!BuildingDataTable || !ItemDataTable)
 		{
@@ -453,11 +469,6 @@ void UBuildingManagerSubsystem::SaveBuildings(const FRobotWriteSaveCallback& Cal
 {
 	const FUniqueNetIdRepl WorldSaveId;
 	UBuildingDataSaveGame* SaveGame = GetSaveGame<UBuildingDataSaveGame>(WorldSaveId);
-	if (!SaveGame)
-	{
-		InitSaveGame(WorldSaveId);
-		SaveGame = GetSaveGame<UBuildingDataSaveGame>(WorldSaveId);
-	}
 	if (!SaveGame)
 	{
 		if (Callback)
@@ -1458,7 +1469,6 @@ void UBuildingManagerSubsystem::Tick(float DeltaTime)
 			}
 		}
 	}
-	TryAutoSaveBuildings();
 	if (!PendingTransactionRecoveryUsers.IsEmpty())
 	{
 		if (UInventorySubsystem* InventorySubsystem = GetGameInstance()->GetSubsystem<UInventorySubsystem>())
@@ -3294,6 +3304,8 @@ void UBuildingManagerSubsystem::MarkWorldDirty()
 {
 	++WorldDataRevision;
 	bWorldDirty = true;
+	// 只登记变化，不在业务调用点写盘；统一自动保存事件会先生成一致快照再后台落盘。
+	MarkSaveDataChanged(FUniqueNetIdRepl());
 }
 
 void UBuildingManagerSubsystem::SaveDirtyBuildings(const FRobotWriteSaveCallback& Callback)
@@ -3309,37 +3321,65 @@ void UBuildingManagerSubsystem::SaveDirtyBuildings(const FRobotWriteSaveCallback
 	SaveBuildings(Callback);
 }
 
+void UBuildingManagerSubsystem::PrepareBuildingsForAutoSave()
+{
+	if (!bBuildingsInitialized || !bWorldDirty || !ActiveBuildingTransactions.IsEmpty()
+		|| !ActiveBuildingDestructions.IsEmpty() || !ActiveBuildingRepairTransactions.IsEmpty())
+	{
+		return;
+	}
+	const FUniqueNetIdRepl WorldSaveId;
+	if (UBuildingDataSaveGame* SaveGame = GetSaveGame<UBuildingDataSaveGame>(WorldSaveId))
+	{
+		SaveGame->Buildings = GetBuildings();
+		SaveGame->ServerCreatedUnixTime = ServerCreatedUnixTime;
+		const double CurrentRunSeconds = ServerCreatedMonotonicTime > 0.0
+			? FMath::Max(0.0, FPlatformTime::Seconds() - ServerCreatedMonotonicTime) : 0.0;
+		SaveGame->AccumulatedServerRunSeconds = AccumulatedServerRunSeconds + FMath::FloorToInt64(CurrentRunSeconds);
+		AutoSavePreparedWorldRevision = WorldDataRevision;
+	}
+}
+
+void UBuildingManagerSubsystem::OnServerAutoSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid()) return;
+	if (!bBuildingsInitialized || !bWorldDirty || !ActiveBuildingTransactions.IsEmpty()
+		|| !ActiveBuildingDestructions.IsEmpty() || !ActiveBuildingRepairTransactions.IsEmpty()) return;
+	if (!HasUncommittedSaveData(UserId))
+	{
+		// 本地运行态脏标记可能来自一笔已经显式提交成功的事务；统一事件只收敛标记。
+		bWorldDirty = false;
+		return;
+	}
+	// 真正的运行态复制由统一门面紧接着调用 PrepareDataForUnifiedSave 完成。
+}
+
+void UBuildingManagerSubsystem::OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId,
+	const bool bSucceeded)
+{
+	if (!UserId.IsValid() && bSucceeded && !HasUncommittedSaveData(UserId))
+	{
+		if (AutoSavePreparedWorldRevision == WorldDataRevision)
+		{
+			bWorldDirty = false;
+			if (GetWorld()) LastAutoSaveTime = GetWorld()->GetTimeSeconds();
+		}
+		else
+		{
+			// 保存期间又有建筑运行态变化，保留到下一轮统一事件重新生成快照。
+			MarkSaveDataChanged(UserId);
+		}
+	}
+}
+
 void UBuildingManagerSubsystem::TryAutoSaveBuildings()
 {
-	UWorld* World = GetWorld();
-	if (!World || World->GetNetMode() == NM_Client || !bBuildingsInitialized || !bWorldDirty
-		|| bAutoSaveInFlight || !ActiveBuildingTransactions.IsEmpty() || !ActiveBuildingDestructions.IsEmpty()
-		|| !ActiveBuildingRepairTransactions.IsEmpty()
-		|| AutoSaveIntervalSeconds <= 0.0f)
+	// 兼容旧调用点，禁止建筑模块自行写盘；统一转发给服务器调度器。
+	if (UServerSubsystem* ServerSubsystem = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
 	{
-		return;
+		ServerSubsystem->RequestAutoSaveAll();
 	}
-	const double Now = World->GetTimeSeconds();
-	if (Now - LastAutoSaveTime < AutoSaveIntervalSeconds)
-	{
-		return;
-	}
-	LastAutoSaveTime = Now;
-	bAutoSaveInFlight = true;
-	const TWeakObjectPtr<UBuildingManagerSubsystem> WeakThis(this);
-	SaveDirtyBuildings([WeakThis](const bool bSucceeded)
-	{
-		if (UBuildingManagerSubsystem* Manager = WeakThis.Get())
-		{
-			Manager->bAutoSaveInFlight = false;
-			if (!bSucceeded && Manager->GetWorld())
-			{
-				const double RetryDelay = FMath::Max(0.1f, Manager->AutoSaveRetryDelaySeconds);
-				Manager->LastAutoSaveTime = Manager->GetWorld()->GetTimeSeconds()
-					- Manager->AutoSaveIntervalSeconds + RetryDelay;
-			}
-		}
-	});
 }
 
 

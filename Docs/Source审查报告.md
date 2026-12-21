@@ -28,7 +28,6 @@
 3. Shipping/非 Windows 分支引用未定义变量 `SavedDir`。
    - 位置：
      - `Source/Robot/Utility/FileUtils.cpp:84-90`
-     - `Source/Robot/Core/SaveGame/SaveGameSetting.cpp:48-54`
    - 影响：当前非 Shipping Windows 开发分支可能暂时避开，但 Shipping 或非 Windows 构建存在明确编译风险。
 
 4. 存在可疑或不规范的 UHT 标记。

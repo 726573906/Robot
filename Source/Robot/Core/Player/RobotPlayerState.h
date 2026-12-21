@@ -108,7 +108,7 @@ private:
 
 public:
 	/** 请求退出当前游戏并触发服务器存档流程。 */
-	UFUNCTION(BlueprintCallable)
+	UFUNCTION(Server, Reliable, BlueprintCallable)
 	void Req_QuitGame();
 
 	void HandleServerDeath(bool bPersistRuntime = true,

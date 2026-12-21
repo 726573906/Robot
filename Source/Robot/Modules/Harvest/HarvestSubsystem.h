@@ -24,6 +24,7 @@ protected:
 	virtual ERobotSaveScope GetSaveScope(const FUniqueNetIdRepl& UserId) const override;
 	virtual FString GetSlotName() const override;
 	virtual TSubclassOf<UBaseSaveGame> GetSaveGameClass() override;
+	virtual void OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId, bool bSucceeded) override;
 
 private:
 	static FString MakeResourceKey(const FString& ResourceInstanceId, const FString& RewardKey);
@@ -44,6 +45,9 @@ private:
 	void OnServerStartGame(const FUniqueNetIdRepl& UserId);
 	UFUNCTION()
 	void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
+	UFUNCTION()
+	void OnServerAutoSave(const FUniqueNetIdRepl& UserId);
+	void MarkWorldDirty();
 
 	TMap<FString, FUniqueNetIdRepl> PendingLoadPlayers;
 	TSet<FString> ActiveResourceTransactions;

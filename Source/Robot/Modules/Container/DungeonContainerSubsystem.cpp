@@ -22,6 +22,13 @@ void UDungeonContainerSubsystem::Initialize(FSubsystemCollectionBase& Collection
 
 void UDungeonContainerSubsystem::Deinitialize()
 {
+	if (UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->OnServerStartGame.RemoveAll(this);
+		Server->OnServerQuitGame.RemoveAll(this);
+		Server->OnServerAutoSave.RemoveAll(this);
+	}
 	RegisteredContainers.Empty();
 	PendingLoadPlayers.Empty();
 	bWorldSaveReady = false;
@@ -34,6 +41,7 @@ void UDungeonContainerSubsystem::BindServer(FSubsystemCollectionBase& Collection
 	Server->RegisterSaveParticipant(SaveParticipant);
 	Server->OnServerStartGame.AddDynamic(this, &UDungeonContainerSubsystem::OnServerStartGame);
 	Server->OnServerQuitGame.AddDynamic(this, &UDungeonContainerSubsystem::OnServerQuitGame);
+	Server->OnServerAutoSave.AddDynamic(this, &UDungeonContainerSubsystem::OnServerAutoSave);
 }
 
 FString UDungeonContainerSubsystem::GetSaveOwnerKey(const FUniqueNetIdRepl& UserId) const
@@ -80,16 +88,12 @@ void UDungeonContainerSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserI
 	Server_LoadSaveGame(WorldId, [this, WorldId](const bool bSucceeded, const bool bSaveNotFound, UBaseSaveGame* Loaded)
 	{
 		bWorldLoadInProgress = false;
-		if (!bSucceeded)
+		if (!bSucceeded || !Cast<UDungeonContainerSaveGame>(Loaded))
 		{
-			// 区分首次运行与损坏文件：损坏文件先隔离再建空存档，避免空档覆盖原文件。
 			EnsureSaveGameAfterLoad(WorldId, bSucceeded, bSaveNotFound);
 		}
-		else if (!Cast<UDungeonContainerSaveGame>(Loaded) && !GetSaveGame<UDungeonContainerSaveGame>(WorldId))
-		{
-			InitSaveGame(WorldId);
-		}
-		bWorldSaveReady = GetSaveGame<UDungeonContainerSaveGame>(WorldId) != nullptr;
+		bWorldSaveReady = bSucceeded && Cast<UDungeonContainerSaveGame>(Loaded) != nullptr
+			&& GetSaveGame<UDungeonContainerSaveGame>(WorldId) != nullptr;
 		if (bWorldSaveReady)
 		{
 			Init(WorldId);
@@ -132,6 +136,25 @@ void UDungeonContainerSubsystem::CompletePendingLoads(bool bSucceeded)
 		for (const TPair<FString, FUniqueNetIdRepl>& Pair : Pending)
 			Server->CompletePlayerLoad(Pair.Value, SaveParticipant, bSucceeded);
 	}
+}
+
+void UDungeonContainerSubsystem::OnServerAutoSave(const FUniqueNetIdRepl& UserId)
+{
+	if (UserId.IsValid() || !bWorldSaveReady || !bWorldDirty) return;
+	// 事务保存可能已经提交了同一份数据；底层状态已 Clean 时只收敛本地提示，不重复写盘。
+	if (!HasUncommittedSaveData(UserId)) bWorldDirty = false;
+}
+
+void UDungeonContainerSubsystem::MarkWorldDirty()
+{
+	bWorldDirty = true;
+	MarkSaveDataChanged(FUniqueNetIdRepl());
+}
+
+void UDungeonContainerSubsystem::OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId,
+	const bool bSucceeded)
+{
+	if (!UserId.IsValid() && bSucceeded && !HasUncommittedSaveData(UserId)) bWorldDirty = false;
 }
 
 void UDungeonContainerSubsystem::RegisterContainer(UDungeonContainerComponent* Container)
@@ -184,7 +207,7 @@ void UDungeonContainerSubsystem::InitializeContainer(UDungeonContainerComponent*
 		{
 			State->PendingContainerIds.Add(Container->GetTreasureChestId());
 			State->bRefreshPending = true;
-			bWorldDirty = true;
+			MarkWorldDirty();
 		}
 	}
 	Container->Server_Init(Data);
@@ -224,7 +247,7 @@ bool UDungeonContainerSubsystem::MarkDungeonRefresh(const FString& DungeonId, co
 		{
 			State->PendingContainerIds.Add(ContainerId);
 		}
-		bWorldDirty = true;
+		MarkWorldDirty();
 	}
 	return true;
 }
@@ -298,7 +321,7 @@ bool UDungeonContainerSubsystem::Server_PrepareContainer(UDungeonContainerCompon
 	if (State->LastRefreshDay <= 0)
 	{
 		State->LastRefreshDay = Day;
-		bWorldDirty = true;
+		MarkWorldDirty();
 	}
 	UTreasureChestSubsystem* Chests = GetGameInstance()->GetSubsystem<UTreasureChestSubsystem>();
 	if (!Chests) return false;
@@ -421,7 +444,7 @@ void UDungeonContainerSubsystem::CompletePendingContainerRefresh(const FString& 
 	{
 		Container->Server_Init(Journal.ChestData);
 	}
-	bWorldDirty = true;
+	MarkWorldDirty();
 	const TWeakObjectPtr<UDungeonContainerSubsystem> WeakThis(this);
 	Server_SaveSaveGame(FUniqueNetIdRepl(), Save,
 		[WeakThis, ContainerId, Journal](const bool bSaved)

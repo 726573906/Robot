@@ -10,9 +10,15 @@ enum class ERobotPlayerLifecycleState : uint8
 {
 	Offline,
 	Loading,
+	LoadingFailed,
+	LoadingExitRequested,
+	LoadingDisconnectRequested,
 	Ready,
-	Saving,
-	SaveTimedOut
+	SavingForExit,
+	SavingForExitFailed,
+	SavingForDisconnect,
+	SavingForDisconnectFailed,
+	SaveFailed
 };
 
 struct FRobotPlayerLifecycleRecord
@@ -22,9 +28,8 @@ struct FRobotPlayerLifecycleRecord
 	ERobotPlayerLifecycleState State = ERobotPlayerLifecycleState::Offline;
 	TSet<FName> PendingLoadParticipants;
 	TSet<FName> PendingSaveParticipants;
-	bool bLoadSucceeded = true;
-	bool bSaveSucceeded = true;
-	bool bQuitRequested = false;
+	/** 只有玩家真正离线后才能执行的运行态清理；主动退出保存失败时全部保留。 */
+	TArray<TFunction<void()>> DeferredOfflineActions;
 	int64 Generation = 0;
 };
 
@@ -68,19 +73,30 @@ public:
 	/** OnServerPlayerOffline 事件委托。 */
 	UPROPERTY(BlueprintAssignable)
 	FOnServerPlayerOffline OnServerPlayerOffline;
-	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnServerSaveTimedOut, const FUniqueNetIdRepl&, UserId);
-	/** OnServerSaveTimedOut 事件委托。 */
+
+	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnServerAutoSave, const FUniqueNetIdRepl&, UserId);
+	/** 统一自动保存事件。参数无效表示世界档，参数有效表示指定玩家档。 */
 	UPROPERTY(BlueprintAssignable)
-	FOnServerSaveTimedOut OnServerSaveTimedOut;
+	FOnServerAutoSave OnServerAutoSave;
 
 	void RegisterSaveParticipant(FName ParticipantName);
 	void CompletePlayerLoad(const FUniqueNetIdRepl& UserId, FName ParticipantName, bool bSucceeded);
 	void CompletePlayerSave(const FUniqueNetIdRepl& UserId, FName ParticipantName, bool bSucceeded);
 	bool StartGame(const FUniqueNetIdRepl& UserId);
-	bool QuitGame(const FUniqueNetIdRepl& UserId);
+	/**
+	 * 请求退出。主动退出传 true：保存失败留在世界并进入 SaveFailed，玩家可再次请求保存；
+	 * 网络断开/踢出传 false：连接已经无法保留，保存完成后正常释放生命周期。
+	 */
+	bool QuitGame(const FUniqueNetIdRepl& UserId, bool bPlayerCanRemainConnected = false);
+	/** 模块在退出保存开始时登记清理动作；保存失败且玩家仍在线时绝不执行。 */
+	void DeferUntilPlayerOffline(const FUniqueNetIdRepl& UserId, TFunction<void()> Action);
 	bool IsPlayerActive(const FUniqueNetIdRepl& UserId) const;
 	bool IsPlayerReady(const FUniqueNetIdRepl& UserId) const;
 	ERobotPlayerLifecycleState GetPlayerLifecycleState(const FUniqueNetIdRepl& UserId) const;
+	/** 存档等待玩家决定恢复时延长加载屏障，避免正常的加载超时先释放生命周期。 */
+	void ExtendPlayerLoadTimeout(const FUniqueNetIdRepl& UserId, float AdditionalSeconds);
+	/** 请求一次统一自动保存；不会替代交易和登出保存。 */
+	void RequestAutoSaveAll();
 	/** 捕获当前广播或指定玩家的生命周期代号，供异步存档回调恢复。 */
 	FRobotPlayerLifecycleContext CaptureLifecycleContext(const FUniqueNetIdRepl& UserId) const;
 	/** 在指定生命周期上下文中同步执行回调；CompletePlayerLoad/Save 会校验该代号。 */
@@ -92,21 +108,26 @@ public:
 	FString GetPlayerAccountId(const FUniqueNetIdRepl& PlatformUserId) const;
 	/** 根据服务器玩家身份反查当前在线的平台身份；未在线时返回无效身份。 */
 	FUniqueNetIdRepl GetPlatformUserId(const FString& PlayerAccountId) const;
-	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Server|Administration")
-	bool Server_ReleaseTimedOutSaveLock(const FString& PlayerAccountId);
 
 private:
-	void BeginSaving(const FString& UserKey);
+	void BeginSaving(const FString& UserKey, ERobotPlayerLifecycleState SavingState);
+	void FinishPlayerOffline(const FString& UserKey, bool bSaveSucceeded, bool bReturnConnectedPlayer);
+	void NotifyExitSaveFailed(const FUniqueNetIdRepl& UserId, const FText& Reason) const;
 	void ArmLifecycleTimeout(const FString& UserKey, float TimeoutSeconds);
 	void ClearLifecycleTimeout(const FString& UserKey);
 	void HandleLifecycleTimeout(const FString& UserKey);
+	void EnsureAutoSaveTimer();
 	void FailPlayerLoading(const FString& UserKey, const FText& Reason);
+	/** 所有存档参与者完成一次性加载和完整性校验后，通知客户端进入角色界面。 */
+	void NotifyPlayerSaveLoadCompleted(const FUniqueNetIdRepl& UserId) const;
 	TSet<FName> SaveParticipants;
 	TMap<FString, FRobotPlayerLifecycleRecord> PlayerLifecycles;
 	TMap<FString, FString> PlayerAccountIds;
 	TMap<FString, FTimerHandle> LifecycleTimeouts;
+	FTimerHandle AutoSaveTimer;
 	float LoadTimeoutSeconds = 30.0f;
 	float SaveTimeoutSeconds = 15.0f;
+	float AutoSaveIntervalSeconds = 60.0f;
 	int64 NextLifecycleGeneration = 1;
 	FRobotPlayerLifecycleContext ActiveLifecycleContext;
 };

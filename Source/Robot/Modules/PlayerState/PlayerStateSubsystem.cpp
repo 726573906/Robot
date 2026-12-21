@@ -76,6 +76,13 @@ void UPlayerStateSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UPlayerStateSubsystem::Deinitialize()
 {
+	if (UServerSubsystem* Server = GetGameInstance()
+		? GetGameInstance()->GetSubsystem<UServerSubsystem>() : nullptr)
+	{
+		Server->OnServerStartGame.RemoveAll(this);
+		Server->OnServerQuitGame.RemoveAll(this);
+		Server->OnServerPlayerReady.RemoveAll(this);
+	}
 	RewardReadLockedStorageKeys.Empty();
 	RewardReadAuthorizedStorageUsers.Empty();
 	Super::Deinitialize();
@@ -456,7 +463,9 @@ void UPlayerStateSubsystem::CompleteRewardRead(UBaseStorageComponent* StorageCom
 	}
 	const FString PreviousRuntimeKey = RewardReadAuthorizedStorageUsers.FindRef(LockKey);
 	const TWeakObjectPtr<UPlayerStateSubsystem> WeakThis(this);
-	if (!UpdateBuildingStorageSnapshot(StorageComponent,
+	// UpdateBuildingStorageSnapshot 的所有同步失败分支已经调用传入的 Callback(false)，
+	// 成功/异步保存失败也在回调中调用 Callback；此处不得再基于返回值重复回调。
+	UpdateBuildingStorageSnapshot(StorageComponent,
 		[UserKey](FStorageItemDatas& Data)
 		{
 			Data.RewardReadAuthorizedUserKey = UserKey;
@@ -483,10 +492,7 @@ void UPlayerStateSubsystem::CompleteRewardRead(UBaseStorageComponent* StorageCom
 				Subsystem->RewardReadAuthorizedStorageUsers.Add(LockKey, PreviousRuntimeKey);
 			}
 			if (Callback) Callback(bSaved);
-		}, true))
-	{
-		if (Callback) Callback(false);
-	}
+		}, true);
 }
 
 void UPlayerStateSubsystem::EndRewardReadLock(UBaseStorageComponent* StorageComponent)
@@ -665,7 +671,7 @@ bool UPlayerStateSubsystem::Server_CommitStorageTakeInternal(UBaseStorageCompone
 						InnerSubsystem->FinishStorageTransfer(StorageSaveId, WeakStorage.Get(), Journal);
 						return;
 					}
-					// 本地和云端均未确认写入时立即撤销运行时背包变更并解除来源容器锁。
+					// 本地存档未确认写入时立即撤销运行时背包变更并解除来源容器锁。
 					bool bRecipientRolledBack = false;
 					if (UInventorySubsystem* CurrentInventory = InnerSubsystem->GetGameInstance()->GetSubsystem<UInventorySubsystem>())
 					{
@@ -1910,13 +1916,12 @@ void UPlayerStateSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 		{
 			EnsureSaveGameAfterLoad(WorldSaveId, bWorldLoaded, bSaveNotFound);
 		}
-		else if (!Cast<UDeathDropSaveGame>(WorldSaveGame) && !GetSaveGame<UDeathDropSaveGame>(WorldSaveId))
+		if (bWorldLoaded && Cast<UDeathDropSaveGame>(WorldSaveGame) != nullptr)
 		{
-			InitSaveGame(WorldSaveId);
+			Init(WorldSaveId);
+			RecoverPendingDeathDropCreations(WorldSaveId);
+			RecoverPendingStorageTransfer(WorldSaveId);
 		}
-		Init(WorldSaveId);
-		RecoverPendingDeathDropCreations(WorldSaveId);
-		RecoverPendingStorageTransfer(WorldSaveId);
 
 		Server_LoadSaveGame(UserId, [this, UserId](const bool bPlayerLoaded,
 			const bool bSaveNotFound, UBaseSaveGame* PlayerSaveGame)
@@ -1925,11 +1930,10 @@ void UPlayerStateSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 			{
 				EnsureSaveGameAfterLoad(UserId, bPlayerLoaded, bSaveNotFound);
 			}
-			else if (!Cast<UDeathDropSaveGame>(PlayerSaveGame) && !GetSaveGame<UDeathDropSaveGame>(UserId))
+			if (bPlayerLoaded && Cast<UDeathDropSaveGame>(PlayerSaveGame) != nullptr)
 			{
-				InitSaveGame(UserId);
+				Init(UserId);
 			}
-			Init(UserId);
 			if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 			{
 				const FUniqueNetIdRepl SharedWorldSaveId;

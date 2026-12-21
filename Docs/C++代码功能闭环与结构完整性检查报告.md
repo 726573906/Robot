@@ -104,14 +104,14 @@ DefaultEngine.ini GameInstanceClass=RobotGameInstance
 ```text
 Server_LoadSaveGame
   -> ResolveSaveId(Scope, OwnerKey, Slot)
-  -> 离线上传日志优先 / 云读回退本地 / 超时回退
-  -> ParseSaveData(版本、CRC、迁移、校验)
+  -> 读取 UE 平台管理的单一 Main 槽 / 异步超时终止
+  -> 反序列化、版本迁移、业务校验、完整性 Hash 校验
   -> FinishLoad -> 业务 Init
 
 Server_SaveSaveGame
-  -> BuildSaveData(版本递增、时间戳、CRC)
-  -> QueueLocalWrite(原子替换+备份+修订检查)
-  -> QueueCloudWrite(持久化上传日志+重试+超时+离线缓存)
+  -> 从内存对象建立不可变全量快照（版本、时间戳、完整性 Hash）
+  -> AsyncSaveGameToSlot 写入 UE 平台管理的单一 Main 槽
+  -> 成功提交内存基线；失败保留脏状态，等待下一次统一保存事件
 ```
 
 关键位置：`Source/Robot/Core/SaveGame/SaveGameSubsystem.cpp:129-231`、`292-331`、`491-603`、`612-678`、`680-947`。

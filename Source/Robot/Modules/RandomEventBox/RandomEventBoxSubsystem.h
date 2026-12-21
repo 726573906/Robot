@@ -34,11 +34,14 @@ protected:
 	virtual FString GetSlotName() const override;
 	virtual TSubclassOf<UBaseSaveGame> GetSaveGameClass() override;
 	virtual void Init(const FUniqueNetIdRepl& UserId) override;
+	virtual void OnUnifiedAutoSaveCompleted(const FUniqueNetIdRepl& UserId, bool bSucceeded) override;
 
 private:
 	void BindServer(FSubsystemCollectionBase& Collection);
 	UFUNCTION() void OnServerStartGame(const FUniqueNetIdRepl& UserId);
 	UFUNCTION() void OnServerQuitGame(const FUniqueNetIdRepl& UserId);
+	UFUNCTION() void OnServerAutoSave(const FUniqueNetIdRepl& UserId);
+	void MarkWorldDirty();
 	void CompletePendingLoads(bool bSucceeded);
 	void InitializeRegisteredBoxes();
 	void InitializeEventBox(ARandomEventBox* EventBox);

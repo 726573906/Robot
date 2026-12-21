@@ -32,18 +32,10 @@ void UWorldRegistrySubsystem::FinishLoad(const bool bSucceeded, const bool bSave
 		OnWorldRegistryLoaded.Broadcast(true);
 		return;
 	}
-	if (!bSucceeded && bSaveNotFound)
-	{
-		// 首次运行没有注册表属于正常情况；损坏文件必须隔离后停止，不能静默生成空表覆盖。
-		InitSaveGame(FUniqueNetIdRepl());
-		bLoaded = GetSaveGame<UWorldRegistrySaveGame>(FUniqueNetIdRepl()) != nullptr;
-		OnWorldRegistryLoaded.Broadcast(bLoaded);
-		return;
-	}
 	if (!bSucceeded)
 	{
-		QuarantineCorruptSave(FUniqueNetIdRepl());
-		UE_LOG(LogTemp, Error, TEXT("世界注册表存档加载失败，已隔离损坏文件并停止加载，避免覆盖原数据。"));
+		PreserveCorruptSaveForRecovery(FUniqueNetIdRepl());
+		UE_LOG(LogTemp, Error, TEXT("世界注册表存档加载失败，已保留原生存档现场并停止加载，避免覆盖原数据。"));
 	}
 	bLoaded = false;
 	OnWorldRegistryLoaded.Broadcast(false);

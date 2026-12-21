@@ -484,21 +484,27 @@ void UPlayerDataSubsystem::OnServerStartGame(const FUniqueNetIdRepl& UserId)
 		{
 			EnsureSaveGameAfterLoad(UserId, bSucceeded, bSaveNotFound);
 		}
-		else if (!Cast<UPlayerDynamicDataSaveGame>(SaveGame))
-		{
-			InitSaveGame(UserId);
-		}
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
 			ServerSubsystem->CompletePlayerLoad(UserId, PlayerDataSaveParticipant,
-				GetSaveGame<UPlayerDynamicDataSaveGame>(UserId) != nullptr);
+				bSucceeded && Cast<UPlayerDynamicDataSaveGame>(SaveGame) != nullptr);
 		}
 	});
 }
 
 void UPlayerDataSubsystem::OnServerQuitGame(const FUniqueNetIdRepl& UserId)
 {
-	RuntimeDataAppliedUsers.Remove(RobotPlayerIdentity::MakeKey(UserId));
+	const TWeakObjectPtr<UPlayerDataSubsystem> WeakThis(this);
+	if (UServerSubsystem* Server = GetGameInstance()->GetSubsystem<UServerSubsystem>())
+	{
+		Server->DeferUntilPlayerOffline(UserId, [WeakThis, UserId]()
+		{
+			if (UPlayerDataSubsystem* Subsystem = WeakThis.Get())
+			{
+				Subsystem->RuntimeDataAppliedUsers.Remove(RobotPlayerIdentity::MakeKey(UserId));
+			}
+		});
+	}
 	if (UPlayerDynamicDataSaveGame* SaveGame = GetSaveGame<UPlayerDynamicDataSaveGame>(UserId))
 	{
 		FPlayerRuntimeSaveData RuntimeData;
