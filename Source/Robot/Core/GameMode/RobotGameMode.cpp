@@ -243,7 +243,14 @@ void ARobotGameMode::Logout(AController* Exiting)
 	{
 		if (UServerSubsystem* ServerSubsystem = GetGameInstance()->GetSubsystem<UServerSubsystem>())
 		{
-			ServerSubsystem->QuitGame(UserId);
+			// Logout 表示网络连接已经失效。必须先在 PlayerState/Pawn 仍有效时同步抓取运行态并
+			// 启动异步存档，然后立即执行 Super::Logout 把角色移出世界；绝不等待磁盘写入。
+			// 保存失败只记录结果并释放离线生命周期，不能把已断线玩家留在“等待重试”状态。
+			if (!ServerSubsystem->QuitGame(UserId, false))
+			{
+				UE_LOG(LogTemp, Warning, TEXT("断线玩家未能启动或接管存档流程，将继续立即移出世界：UserId=%s State=%d"),
+					*UserId.ToDebugString(), static_cast<int32>(ServerSubsystem->GetPlayerLifecycleState(UserId)));
+			}
 		}
 	}
 	Super::Logout(Exiting);

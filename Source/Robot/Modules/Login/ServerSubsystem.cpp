@@ -140,12 +140,42 @@ bool UServerSubsystem::QuitGame(const FUniqueNetIdRepl& UserId, const bool bPlay
 			? ERobotPlayerLifecycleState::LoadingExitRequested
 			: ERobotPlayerLifecycleState::LoadingDisconnectRequested;
 		return true;
+	case ERobotPlayerLifecycleState::LoadingExitRequested:
+		// 网络断线高于主动退出：连接已经不存在，加载完成后只能走断线保存和离线清理。
+		// 不能继续保留“保存失败后留在世界”的语义，否则没有 Controller 的生命周期会永久残留。
+		if (!bPlayerCanRemainConnected)
+		{
+			Record->State = ERobotPlayerLifecycleState::LoadingDisconnectRequested;
+		}
+		return true;
+	case ERobotPlayerLifecycleState::LoadingDisconnectRequested:
+		return !bPlayerCanRemainConnected;
 	case ERobotPlayerLifecycleState::Ready:
 	case ERobotPlayerLifecycleState::SaveFailed:
 		BeginSaving(UserKey, bPlayerCanRemainConnected
 			? ERobotPlayerLifecycleState::SavingForExit
 			: ERobotPlayerLifecycleState::SavingForDisconnect);
 		return true;
+	case ERobotPlayerLifecycleState::SavingForExit:
+		if (!bPlayerCanRemainConnected)
+		{
+			// 不重启已经在途的保存，也不丢弃参与者集合；只把完成策略切换为断线。
+			// 后续无论保存成功、失败还是超时，都必须释放玩家生命周期，绝不等待已消失的客户端重试。
+			Record->State = ERobotPlayerLifecycleState::SavingForDisconnect;
+			return true;
+		}
+		return false;
+	case ERobotPlayerLifecycleState::SavingForExitFailed:
+		if (!bPlayerCanRemainConnected)
+		{
+			Record->State = ERobotPlayerLifecycleState::SavingForDisconnectFailed;
+			return true;
+		}
+		return false;
+	case ERobotPlayerLifecycleState::SavingForDisconnect:
+	case ERobotPlayerLifecycleState::SavingForDisconnectFailed:
+		// Logout 可能被网络层重复通知；断线流程必须幂等，不能重复建立保存链。
+		return !bPlayerCanRemainConnected;
 	default:
 		return false;
 	}

@@ -85,7 +85,8 @@ public:
 	bool StartGame(const FUniqueNetIdRepl& UserId);
 	/**
 	 * 请求退出。主动退出传 true：保存失败留在世界并进入 SaveFailed，玩家可再次请求保存；
-	 * 网络断开/踢出传 false：连接已经无法保留，保存完成后正常释放生命周期。
+	 * 网络断开/踢出传 false：连接已经无法保留，立即由 GameMode/网络层移出世界，后台保存完成后
+	 * 释放内存生命周期。断线会不可逆地接管正在进行的主动退出保存，失败或超时也不能等待玩家重试。
 	 */
 	bool QuitGame(const FUniqueNetIdRepl& UserId, bool bPlayerCanRemainConnected = false);
 	/** 模块在退出保存开始时登记清理动作；保存失败且玩家仍在线时绝不执行。 */
