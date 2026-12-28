@@ -14,6 +14,7 @@
 #include "Robot/Modules/Chest/TreasureChestSubsystem.h"
 #include "Robot/Modules/Crafting/CraftingComponent.h"
 #include "Robot/Modules/Buildings/CoreRepair/CoreRepairBuilding.h"
+#include "Robot/Modules/Mechanism/GameMechanismBase.h"
 #include "Robot/Modules/Buildings/AttributeRepair/AttributeRepairBuilding.h"
 #include "Robot/Modules/Buildings/Repair/RobotRepairTags.h"
 #include "Robot/Modules/Buildings/Talent/TalentBuilding.h"
@@ -302,6 +303,29 @@ void ARobotPlayerController::Req_ConfirmCreateNewSave_Implementation()
 	}
 }
 
+void ARobotPlayerController::Req_SubmitMechanismPassword(AActor* MechanismActor, const TArray<int32>& Digits)
+{
+	if (!IsLocalController()) return;
+	Req_SubmitMechanismPasswordOnServer(MechanismActor, Digits);
+}
+
+void ARobotPlayerController::Req_SubmitMechanismPasswordOnServer_Implementation(AActor* MechanismActor,
+	const TArray<int32>& Digits)
+{
+	AGameMechanismPassword* PasswordMechanism = Cast<AGameMechanismPassword>(MechanismActor);
+	const bool bAccepted = CanPerformGameplayActions() && PasswordMechanism
+		&& PasswordMechanism->Server_SubmitPassword(GetPawn(), Digits);
+	if (!bAccepted)
+	{
+		NotifyClientPrompt(TEXT("Mechanism.PasswordRejected"),
+			NSLOCTEXT("RobotMechanism", "PasswordRejected", "机关密码错误或当前无法操作。"),
+			ERobotPromptSeverity::Warning);
+		return;
+	}
+	NotifyClientPrompt(TEXT("Mechanism.PasswordAccepted"),
+		NSLOCTEXT("RobotMechanism", "PasswordAccepted", "机关已开启。"),
+		ERobotPromptSeverity::Info);
+}
 void ARobotPlayerController::Req_CancelSaveRecovery_Implementation()
 {
 	if (!HasAuthority() || !PlayerState || !PlayerState->GetUniqueId().IsValid()) return;

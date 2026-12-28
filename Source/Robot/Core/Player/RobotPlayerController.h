@@ -24,6 +24,7 @@ class UBankNPCInteractionComponent;
 class UTreasureChestComponent;
 class UBaseStorageComponent;
 class ARobotPlayerController;
+class AGameMechanismPassword;
 
 struct FTreasureChestRewardReadEntry
 {
@@ -219,6 +220,10 @@ public:
 	/** 存档异常后取消恢复；原存档不会被修改，本次进入结束。 */
 	UFUNCTION(BlueprintCallable, Server, Reliable, Category="SaveGame|Recovery")
 	void Req_CancelSaveRecovery();
+
+	/** 向服务器提交四位机关密码；密码校验和开启状态都由服务器完成。 */
+	UFUNCTION(BlueprintCallable, Category="Mechanism|Password")
+	void Req_SubmitMechanismPassword(AActor* MechanismActor, const TArray<int32>& Digits);
 
 	/** 正式客户端入口：先根据已复制状态预检查，再向服务器发送请求。 */
 	UFUNCTION(BlueprintCallable, Category="Storage|Request")
@@ -434,6 +439,9 @@ private:
 	/** 独立的世界聊天通讯组件。 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="World|Chat", meta=(AllowPrivateAccess="true"))
 	TObjectPtr<UWorldChatComponent> WorldChatComponent;
+	UFUNCTION(Server, Reliable)
+	void Req_SubmitMechanismPasswordOnServer(AActor* MechanismActor, const TArray<int32>& Digits);
+
 	UFUNCTION(Server, Reliable)
 	void Req_OpenStorageOnServer(AActor* StorageActor, int32 RequestId);
 	UFUNCTION(Server, Reliable)
