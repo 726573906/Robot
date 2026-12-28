@@ -4,6 +4,7 @@
 #include "CoreMinimal.h"
 #include "BuildingState.h"
 #include "BuildingRepairData.h"
+#include "ControlConsoleData.h"
 #include "UObject/Object.h"
 #include "BuildingData.generated.h"
 
@@ -47,4 +48,7 @@ struct FBuildingData
 	/** 放置前建筑道具的实例值；用于保存矿机耐久等必须随拆除道具带走的状态。 */
 	UPROPERTY()
 	int32 ItemValue = -1;
+	/** 操控台体系运行数据；None 时不影响原有独立建筑。 */
+	UPROPERTY()
+	FControlConsoleBuildingData ControlConsoleData;
 };

@@ -34,6 +34,8 @@ namespace
 			&& Data.ItemValue >= -1
 			&& FMath::IsFinite(Data.MaxHealth) && FMath::IsFinite(Data.CurrentHealth)
 			&& bValidHealth && bValidRepairData
+			&& static_cast<uint8>(Data.ControlConsoleData.Type) <= static_cast<uint8>(EControlConsoleBuildingType::Storage)
+			&& Data.ControlConsoleData.IsValidForSave()
 			&& RobotSaveDataValidation::IsTransformValid(Data.Transform)
 			&& static_cast<uint8>(Data.State) <= static_cast<uint8>(EBuildingState::Complete);
 	}

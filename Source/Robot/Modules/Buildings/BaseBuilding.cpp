@@ -46,6 +46,7 @@ void ABaseBuilding::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLif
 	DOREPLIFETIME(ThisClass, MaxHealth);
 	DOREPLIFETIME(ThisClass, CurrentHealth);
 	DOREPLIFETIME(ThisClass, BuildingRepairData);
+	DOREPLIFETIME(ThisClass, ControlConsoleData);
 }
 
 void ABaseBuilding::SetData(const FBuildingConfig& InBuildingConfig, const FString& InUniqueId,
@@ -121,6 +122,31 @@ void ABaseBuilding::SetBuildingRepairData(const FBuildingRepairData& InRepairDat
 void ABaseBuilding::OnRep_BuildingRepairData()
 {
 	OnBuildingRepairStateChanged.Broadcast(BuildingRepairData);
+}
+
+void ABaseBuilding::OnRep_ControlConsoleData()
+{
+}
+
+bool ABaseBuilding::CanPlaceBuilding(const UWorld* World, const FTransform& Transform,
+	const ABaseBuilding* ParentBuilding, FString& OutReason) const
+{
+	OutReason.Reset();
+	return World != nullptr && !Transform.ContainsNaN();
+}
+
+FControlConsoleBuildingData ABaseBuilding::GetInitialControlConsoleData() const
+{
+	return FControlConsoleBuildingData();
+}
+
+void ABaseBuilding::SetControlConsoleData(const FControlConsoleBuildingData& InData)
+{
+	ControlConsoleData = InData;
+	if (HasAuthority())
+	{
+		ForceNetUpdate();
+	}
 }
 
 bool ABaseBuilding::IsWithinRepairAccessRange(const APawn* Pawn) const

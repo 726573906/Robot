@@ -4,6 +4,7 @@
 #include "CoreMinimal.h"
 #include "Cfgs/BuildingConfig.h"
 #include "Data/BuildingRepairData.h"
+#include "Data/ControlConsoleData.h"
 #include "Data/BuildingState.h"
 #include "GameFramework/Actor.h"
 #include "BaseBuilding.generated.h"
@@ -49,6 +50,8 @@ private:
 	float RepairAccessDistance = 300.0f;
 	UPROPERTY(ReplicatedUsing=OnRep_BuildingRepairData)
 	FBuildingRepairData BuildingRepairData;
+	UPROPERTY(ReplicatedUsing=OnRep_ControlConsoleData)
+	FControlConsoleBuildingData ControlConsoleData;
 	UPROPERTY(Transient)
 	EBuildingHealthState BuildingHealthState = EBuildingHealthState::Normal;
 	bool bBuildingHealthStateInitialized = false;
@@ -59,6 +62,8 @@ private:
 	void OnRep_CurrentHealth();
 	UFUNCTION()
 	void OnRep_BuildingRepairData();
+	UFUNCTION()
+	void OnRep_ControlConsoleData();
 	EBuildingHealthState CalculateBuildingHealthState() const;
 	void RefreshBuildingHealthState(bool bForceUpdate = false);
 
@@ -79,6 +84,14 @@ public:
 	void SetBuildingState(EBuildingState InState);
 	void SetHealth(float InCurrentHealth, float InMaxHealth);
 	void SetBuildingRepairData(const FBuildingRepairData& InRepairData);
+	/** 建筑统一放置接口；独立建筑默认允许，专用建筑可按世界和父建筑增加规则。 */
+	virtual bool CanPlaceBuilding(const UWorld* World, const FTransform& Transform,
+		const ABaseBuilding* ParentBuilding, FString& OutReason) const;
+	/** 返回新建实例的专用运行数据；None 保持原有独立建筑路径。 */
+	virtual FControlConsoleBuildingData GetInitialControlConsoleData() const;
+	void SetControlConsoleData(const FControlConsoleBuildingData& InData);
+	UFUNCTION(BlueprintPure, Category="Building|ControlConsole")
+	FControlConsoleBuildingData GetControlConsoleBuildingData() const { return ControlConsoleData; }
 
 	DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnBuildingStateChanged, EBuildingState, NewState);
 	/** OnBuildingStateChanged 事件委托。 */

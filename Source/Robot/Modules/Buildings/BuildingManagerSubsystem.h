@@ -50,7 +50,7 @@ public:
 	FOnBuildingActorReady OnBuildingActorReady;
 
 	/** 在权威世界状态中创建一座建筑，可用于新建或存档恢复。 */
-	bool CreateBuilding(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId, const FString& OwnerUserId, const FString& ExistingUniqueId = FString(), int64 ExistingDuration = 0, EBuildingState ExistingState = EBuildingState::Building, bool bSaveImmediately = true, int64 ExistingBuildStartTime = 0, int64 ExistingBuildTime = -1, bool bValidatePlacement = true, float ExistingMaxHealth = -1.0f, float ExistingCurrentHealth = -1.0f, int32 ExistingItemValue = -1, const FBuildingRepairData& ExistingRepairData = FBuildingRepairData());
+	bool CreateBuilding(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId, const FString& OwnerUserId, const FString& ExistingUniqueId = FString(), int64 ExistingDuration = 0, EBuildingState ExistingState = EBuildingState::Building, bool bSaveImmediately = true, int64 ExistingBuildStartTime = 0, int64 ExistingBuildTime = -1, bool bValidatePlacement = true, float ExistingMaxHealth = -1.0f, float ExistingCurrentHealth = -1.0f, int32 ExistingItemValue = -1, const FBuildingRepairData& ExistingRepairData = FBuildingRepairData(), const FControlConsoleBuildingData& ExistingControlConsoleData = FControlConsoleBuildingData());
 	/** 从权威世界状态移除建筑并返回对应建筑道具 ID 和实例值。 */
 	bool RemoveBuilding(const FString& UniqueId, FString& ItemId, int32& NewValue, bool bSaveImmediately = true, bool bDiscardContainedItems = false);
 	/** 以背包和世界双存档事务创建建筑。 */
@@ -67,6 +67,10 @@ public:
 	bool Client_CheckPlacement(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId) const;
 	/** 在服务器上校验指定玩家是否可创建目标建筑。 */
 	bool CheckCreateBuilding(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId, const FString& OwnerUserId, const FString& LegacyOwnerUserId = FString()) const;
+	/** 操控台统一读取的直接子建筑快照；未流送的子建筑也会返回。 */
+	bool GetDirectChildBuildingData(const FString& ParentUniqueId, TArray<FBuildingData>& OutChildren) const;
+	/** 修改操控台子建筑运行数据并标记世界存档脏状态。 */
+	bool SetBuildingControlConsoleData(const FString& UniqueId, const FControlConsoleBuildingData& Data);
 	/** 在服务器上校验建筑归属、容器状态和功能状态是否允许拆除。 */
 	bool CheckRemoveBuilding(const FString& UniqueId, const FString& OwnerUserId, const FString& LegacyOwnerUserId = FString(), bool* bOutStorageNotEmpty = nullptr, bool* bOutStorageBusy = nullptr, bool* bOutCraftingNotEmpty = nullptr, bool* bOutCraftingBusy = nullptr, bool* bOutFeatureBusy = nullptr) const;
 	/** 返回建筑唯一 ID 对应的建筑道具 ID。 */
@@ -75,6 +79,8 @@ public:
 	bool GetBuildingTransform(const FString& UniqueId, FTransform& OutTransform) const;
 	/** 返回建筑唯一 ID 对应的完整保存数据和道具实例值。 */
 	bool GetBuildingDataByUniqueId(const FString& UniqueId, FBuildingData& OutData, int32& OutItemValue) const;
+	/** 返回已流送建筑 Actor；未流送时返回空，由调用方决定是否拒绝实时交互。 */
+	ABaseBuilding* GetBuildingActorByUniqueId(const FString& UniqueId) const;
 	/** 判断指定道具 ID 是否存在可放置建筑配置。 */
 	bool IsBuildingItemConfigured(const FString& ItemId) const;
 	/** 判断指定道具 ID 是否配置为目标建筑 Actor 类型。 */
@@ -197,6 +203,9 @@ private:
 	bool Client_IsPlacementOverlapping(const FBuildingConfig& BuildingConfig, const FTransform& Transform) const;
 	/** 服务端使用完整建筑索引执行权威 OccupiedBounds 重叠校验。 */
 	bool IsPlacementOverlapping(const FBuildingConfig& BuildingConfig, const FTransform& Transform) const;
+	/** 调用建筑类的统一放置接口；所有新专用建筑必须通过这里增加额外规则。 */
+	bool CheckBuildingClassPlacement(const FString& ItemId, const FTransform& Transform,
+		const FString& ParentUniqueId, FString* OutReason = nullptr) const;
 	/** 把单个运行时建筑节点转换为保存数据。 */
 	FBuildingData GetBuildingData(UBuildingItem* Item);
 	/** 按服务器世界时间推进单个建筑的建造状态。 */

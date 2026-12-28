@@ -31,6 +31,9 @@ struct FBuildingConfig : public FTableRowBase
 	/** 可用于维修本建筑的道具 ID；为空时建筑血量归零后销毁。 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category="Repair")
 	TArray<FString> RepairItemIds;
+	/** 由建筑类统一接口执行的额外放置规则。 */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category="Placement")
+	bool bRequireClearWorldPlacement = false;
 
 	/** 陷阱伤害类型；仅由陷阱建筑类读取，其他建筑忽略。 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category="Trap", meta=(Categories="DamageType"))

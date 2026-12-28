@@ -1522,7 +1522,7 @@ void UBuildingManagerSubsystem::Tick(float DeltaTime)
 	}
 }
 
-bool UBuildingManagerSubsystem::CreateBuilding(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId, const FString& OwnerUserId, const FString& ExistingUniqueId, const int64 ExistingDuration, const EBuildingState ExistingState, const bool bSaveImmediately, const int64 ExistingBuildStartTime, const int64 ExistingBuildTime, const bool bValidatePlacement, const float ExistingMaxHealth, const float ExistingCurrentHealth, const int32 ExistingItemValue, const FBuildingRepairData& ExistingRepairData)
+bool UBuildingManagerSubsystem::CreateBuilding(const FString& ItemId, const FTransform& Transform, const FString& ParentUniqueId, const FString& OwnerUserId, const FString& ExistingUniqueId, const int64 ExistingDuration, const EBuildingState ExistingState, const bool bSaveImmediately, const int64 ExistingBuildStartTime, const int64 ExistingBuildTime, const bool bValidatePlacement, const float ExistingMaxHealth, const float ExistingCurrentHealth, const int32 ExistingItemValue, const FBuildingRepairData& ExistingRepairData, const FControlConsoleBuildingData& ExistingControlConsoleData)
 {
 	FBuildingConfig BuildingConfig;
 	FItemConfig ItemConfig;
@@ -1562,6 +1562,20 @@ bool UBuildingManagerSubsystem::CreateBuilding(const FString& ItemId, const FTra
 	const float CurrentHealth = ExistingCurrentHealth >= 0.0f ? FMath::Clamp(ExistingCurrentHealth, 0.0f, MaxHealth) : MaxHealth;
 	BuildingItem->SetData(UniqueId, BuildingConfig, ItemConfig, Transform, BuildStartTime, BuildTime,
 		ParentUniqueId, OwnerUserId, MaxHealth, CurrentHealth, ExistingItemValue, ExistingRepairData);
+	FControlConsoleBuildingData InitialControlConsoleData = ExistingControlConsoleData;
+	if (InitialControlConsoleData.Type == EControlConsoleBuildingType::None)
+	{
+		UClass* ActorClass = ItemConfig.Actor.ResolveClass();
+		if (!ActorClass)
+		{
+			ActorClass = ItemConfig.Actor.TryLoadClass<ABaseBuilding>();
+		}
+		if (const ABaseBuilding* BuildingCDO = ActorClass ? Cast<ABaseBuilding>(ActorClass->GetDefaultObject()) : nullptr)
+		{
+			InitialControlConsoleData = BuildingCDO->GetInitialControlConsoleData();
+		}
+	}
+	BuildingItem->SetControlConsoleData(InitialControlConsoleData);
 	BuildingItem->SetState(ExistingState);
 	if (ParentUniqueId.IsEmpty())
 	{
@@ -1769,6 +1783,10 @@ bool UBuildingManagerSubsystem::CheckCreateBuilding(const FString& ItemId, const
 	{
 		return false;
 	}
+	if (!CheckBuildingClassPlacement(ItemId, Transform, ParentUniqueId))
+	{
+		return false;
+	}
 	if (BuildingConfig.ContainerId.IsEmpty())
 	{
 		return ParentUniqueId.IsEmpty();
@@ -1811,7 +1829,8 @@ bool UBuildingManagerSubsystem::Client_CheckPlacement(const FString& ItemId, con
 	}
 	if (BuildingConfig.ContainerId.IsEmpty())
 	{
-		return ParentUniqueId.IsEmpty() && !Client_IsPlacementOverlapping(BuildingConfig, Transform);
+		return ParentUniqueId.IsEmpty() && !Client_IsPlacementOverlapping(BuildingConfig, Transform)
+			&& CheckBuildingClassPlacement(ItemId, Transform, ParentUniqueId);
 	}
 
 	const ABaseBuilding* ParentActor = nullptr;
@@ -1865,7 +1884,56 @@ bool UBuildingManagerSubsystem::Client_CheckPlacement(const FString& ItemId, con
 	}
 	const FVector ParentLocalLocation = ParentActor->GetActorTransform().InverseTransformPosition(Location);
 	return ParentConfig.Bounds.IsValid && ParentConfig.Bounds.IsInsideOrOn(ParentLocalLocation)
-		&& !Client_IsPlacementOverlapping(BuildingConfig, Transform);
+		&& !Client_IsPlacementOverlapping(BuildingConfig, Transform)
+		&& CheckBuildingClassPlacement(ItemId, Transform, ParentUniqueId);
+}
+
+bool UBuildingManagerSubsystem::CheckBuildingClassPlacement(const FString& ItemId, const FTransform& Transform,
+	const FString& ParentUniqueId, FString* OutReason) const
+{
+	if (OutReason)
+	{
+		OutReason->Reset();
+	}
+	FItemConfig ItemConfig;
+	if (!GetItemConfig(ItemId, ItemConfig))
+	{
+		return false;
+	}
+	UClass* ActorClass = ItemConfig.Actor.ResolveClass();
+	if (!ActorClass)
+	{
+		ActorClass = ItemConfig.Actor.TryLoadClass<ABaseBuilding>();
+	}
+	const ABaseBuilding* BuildingCDO = ActorClass ? Cast<ABaseBuilding>(ActorClass->GetDefaultObject()) : nullptr;
+	if (!BuildingCDO)
+	{
+		return false;
+	}
+	const ABaseBuilding* ParentBuilding = nullptr;
+	if (!ParentUniqueId.IsEmpty())
+	{
+		if (const UBuildingItem* ParentItem = FindBuildingItem(ParentUniqueId))
+		{
+			ParentBuilding = Cast<ABaseBuilding>(ParentItem->Actor);
+			if (!ParentBuilding)
+			{
+				UClass* ParentClass = ParentItem->GetActorPath().ResolveClass();
+				if (!ParentClass)
+				{
+					ParentClass = ParentItem->GetActorPath().TryLoadClass<ABaseBuilding>();
+				}
+				ParentBuilding = ParentClass ? Cast<ABaseBuilding>(ParentClass->GetDefaultObject()) : nullptr;
+			}
+		}
+	}
+	FString Reason;
+	const bool bAllowed = BuildingCDO->CanPlaceBuilding(GetWorld(), Transform, ParentBuilding, Reason);
+	if (OutReason)
+	{
+		*OutReason = MoveTemp(Reason);
+	}
+	return bAllowed;
 }
 
 bool UBuildingManagerSubsystem::Client_IsPlacementOverlapping(const FBuildingConfig& BuildingConfig, const FTransform& Transform) const
@@ -2667,6 +2735,50 @@ bool UBuildingManagerSubsystem::GetBuildingDataByUniqueId(const FString& UniqueI
 	return false;
 }
 
+ABaseBuilding* UBuildingManagerSubsystem::GetBuildingActorByUniqueId(const FString& UniqueId) const
+{
+	const UBuildingItem* Item = FindBuildingItem(UniqueId);
+	return Item ? Cast<ABaseBuilding>(Item->Actor) : nullptr;
+}
+
+bool UBuildingManagerSubsystem::GetDirectChildBuildingData(const FString& ParentUniqueId, TArray<FBuildingData>& OutChildren) const
+{
+	OutChildren.Reset();
+	const FBuildingGroup* Group = FindBuildingGroup(ParentUniqueId);
+	if (!Group || !Group->BuildingItem)
+	{
+		return false;
+	}
+	for (const TPair<FString, TObjectPtr<UBuildingItem>>& Pair : Group->ChildrenItems)
+	{
+		if (Pair.Value && !Pair.Value->IsRemoved())
+		{
+			OutChildren.Add(const_cast<UBuildingManagerSubsystem*>(this)->GetBuildingData(Pair.Value));
+		}
+	}
+	return true;
+}
+
+bool UBuildingManagerSubsystem::SetBuildingControlConsoleData(const FString& UniqueId, const FControlConsoleBuildingData& Data)
+{
+	if (!Data.IsValidForSave())
+	{
+		return false;
+	}
+	UBuildingItem* Item = FindBuildingItem(UniqueId);
+	if (!Item)
+	{
+		return false;
+	}
+	Item->SetControlConsoleData(Data);
+	if (ABaseBuilding* Building = Cast<ABaseBuilding>(Item->Actor))
+	{
+		Building->SetControlConsoleData(Data);
+	}
+	MarkWorldDirty();
+	return true;
+}
+
 bool UBuildingManagerSubsystem::SetBuildingItemValue(const FString& UniqueId, const int32 NewValue)
 {
 	UBuildingItem* Item = FindBuildingItem(UniqueId);
@@ -2776,7 +2888,7 @@ bool UBuildingManagerSubsystem::InitBuildings(const TArray<FBuildingDatas>& Buil
 			Building.Building.OwnerUserId, Building.Building.UniqueId, Building.Building.Duration,
 			Building.Building.State, false, Building.Building.BuildStartTime, Building.Building.BuildTime, false,
 			Building.Building.MaxHealth, Building.Building.CurrentHealth, Building.Building.ItemValue,
-			Building.Building.RepairData))
+			Building.Building.RepairData, Building.Building.ControlConsoleData))
 		{
 			UE_LOG(LogTemp, Error, TEXT("建筑存档根节点无法恢复：UniqueId=%s ItemId=%s"),
 				*Building.Building.UniqueId, *Building.Building.ItemId);
@@ -2802,7 +2914,8 @@ bool UBuildingManagerSubsystem::InitBuildings(const TArray<FBuildingDatas>& Buil
 				}
 				if (CreateBuilding(Item.ItemId, Item.Transform, Item.ParentUniqueId, Item.OwnerUserId,
 					Item.UniqueId, Item.Duration, Item.State, false, Item.BuildStartTime, Item.BuildTime, false,
-					Item.MaxHealth, Item.CurrentHealth, Item.ItemValue, Item.RepairData))
+					Item.MaxHealth, Item.CurrentHealth, Item.ItemValue, Item.RepairData,
+					Item.ControlConsoleData))
 				{
 					if (!Item.SystemBuildingKey.IsEmpty()) SetSystemBuildingKey(Item.UniqueId, Item.SystemBuildingKey);
 					PendingChildren.RemoveAtSwap(Index);
@@ -2960,6 +3073,7 @@ void UBuildingManagerSubsystem::OnSpawnFinished(const FGuid Guid, AActor* SpawnA
 				Item->GetState(), Item->GetStartTime(), Item->GetBuildingTime(), Item->GetMaxHealth(),
 				Item->GetCurrentHealth());
 			Building->SetBuildingRepairData(Item->GetRepairData());
+			Building->SetControlConsoleData(Item->GetControlConsoleData());
 			OnBuildingActorReady.Broadcast(Item->GetUniqueId(), Building);
 		}
 		//当前Actor有Parent
@@ -3229,6 +3343,7 @@ FBuildingData UBuildingManagerSubsystem::GetBuildingData(UBuildingItem* Item)
 	BuildingData.CurrentHealth = Item->GetCurrentHealth();
 	BuildingData.RepairData = Item->GetRepairData();
 	BuildingData.ItemValue = Item->GetValue();
+	BuildingData.ControlConsoleData = Item->GetControlConsoleData();
 	return BuildingData;
 }
 

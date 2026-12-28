@@ -46,6 +46,8 @@ class ROBOT_API UBuildingItem : public UObject
 	float CurrentHealth = 1.0f;
 	UPROPERTY(Transient)
 	FBuildingRepairData RepairData;
+	UPROPERTY(Transient)
+	FControlConsoleBuildingData ControlConsoleData;
 	/** 建筑道具的实例值；放置、世界存档和拆除返还共用同一份权威数据。 */
 	UPROPERTY(Transient)
 	int32 ItemValue = 0;
@@ -163,6 +165,16 @@ public:
 	void SetRepairData(const FBuildingRepairData& InRepairData)
 	{
 		RepairData = InRepairData;
+	}
+
+	const FControlConsoleBuildingData& GetControlConsoleData() const
+	{
+		return ControlConsoleData;
+	}
+
+	void SetControlConsoleData(const FControlConsoleBuildingData& InData)
+	{
+		ControlConsoleData = InData;
 	}
 
 	int32 GetChildCount() const
