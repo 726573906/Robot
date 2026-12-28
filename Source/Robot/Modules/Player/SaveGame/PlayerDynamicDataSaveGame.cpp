@@ -64,6 +64,7 @@ bool UPlayerDynamicDataSaveGame::ValidateSaveData() const
 		case ERobotDeathState::Alive:
 		case ERobotDeathState::DBNO:
 		case ERobotDeathState::Immortal:
+			break;
 		case ERobotDeathState::Death:
 			break;
 		default:

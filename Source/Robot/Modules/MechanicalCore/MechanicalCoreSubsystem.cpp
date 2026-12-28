@@ -203,7 +203,7 @@ bool UMechanicalCoreSubsystem::Server_EquipCore(const FUniqueNetIdRepl& UserId, 
 	if (!UserId.IsValid() || CoreItemId.IsEmpty() || !PlayerState || !PlayerState->HasAuthority()
 		|| !Character || !ASC || !InventoryComponent || !Inventory || !SaveGame || !Server
 		|| !Server->IsPlayerReady(UserId)
-		|| (ASC->DeathState != ERobotDeathState::Alive && ASC->DeathState != ERobotDeathState::Immortal)
+		|| ASC->DeathState != ERobotDeathState::Alive
 		|| ActiveCoreDamageSaves.Contains(RobotPlayerIdentity::MakeKey(UserId))
 		|| !SaveGame->PendingTransactions.IsEmpty() || SaveGame->PendingDeathDropId != INDEX_NONE
 		|| !ResolveCoreConfig(CoreItemId, Config)
@@ -365,7 +365,7 @@ bool UMechanicalCoreSubsystem::Server_UnequipCore(const FUniqueNetIdRepl& UserId
 	FMechanicalCoreConfig Config;
 	if (!UserId.IsValid() || SlotIndex < 0 || !PlayerState || !PlayerState->HasAuthority() || !ASC
 		|| !InventoryComponent || !Inventory
-		|| (ASC->DeathState != ERobotDeathState::Alive && ASC->DeathState != ERobotDeathState::Immortal)
+		|| ASC->DeathState != ERobotDeathState::Alive
 		|| !SaveGame || !Core
 		|| ActiveCoreDamageSaves.Contains(RobotPlayerIdentity::MakeKey(UserId))
 		|| !SaveGame->PendingTransactions.IsEmpty() || SaveGame->PendingDeathDropId != INDEX_NONE

@@ -540,8 +540,7 @@ bool URobotAbilitySystemComponent::Server_RequestTeammateRevive(APlayerState* Re
 	}
 	ARobotPlayerState* RobotReviver = Cast<ARobotPlayerState>(Reviver);
 	URobotAbilitySystemComponent* ReviverASC = RobotReviver ? RobotReviver->GetRobotAbilitySystemComponent() : nullptr;
-	if (!ReviverASC || (ReviverASC->DeathState != ERobotDeathState::Alive
-		&& ReviverASC->DeathState != ERobotDeathState::Immortal)
+	if (!ReviverASC || (ReviverASC->DeathState != ERobotDeathState::Alive)
 		|| ReviverASC->bEnergyRecoveryPending)
 	{
 		return false;
@@ -808,7 +807,7 @@ bool URobotAbilitySystemComponent::CanPerformGameplayActions() const
 
 bool URobotAbilitySystemComponent::IsGameplayActionStateAllowed(const ERobotDeathState State)
 {
-	return State == ERobotDeathState::Alive || State == ERobotDeathState::Immortal;
+	return State == ERobotDeathState::Alive;
 }
 
 bool URobotAbilitySystemComponent::IsTeammateReviveState(const ERobotDeathState State, const FGameplayTag Reason)
@@ -1332,7 +1331,7 @@ bool URobotAbilitySystemComponent::Server_ApplyAttributeRuntimeState(const float
 		|| (DeathState != ERobotDeathState::Death && DeathState != ERobotDeathState::DBNO
 			&& SavedDeathReason.IsValid())
 		|| (DeathState != ERobotDeathState::Death && DeathState != ERobotDeathState::DBNO
-			&& DeathState != ERobotDeathState::Immortal && ResolvedReason.IsValid()))
+			&& ResolvedReason.IsValid()))
 	{
 		return false;
 	}
@@ -1694,7 +1693,6 @@ void URobotAbilitySystemComponent::EvaluateDeathAfterAttributeChange(const FGame
 {
 	if (bSuppressAutomaticDeathEvaluation || !bVitalAttributesInitialized
 		|| DeathState == ERobotDeathState::Death || DeathState == ERobotDeathState::DBNO
-		|| DeathState == ERobotDeathState::Immortal
 		|| (Attribute != RobotAttributeTags::XAttrKey_Base_EnergyCapacity
 			&& Attribute != RobotAttributeTags::XAttrKey_Base_Core
 			&& Attribute != RobotAttributeTags::XAttrKey_Base_Structure))
@@ -1877,7 +1875,7 @@ void URobotAbilitySystemComponent::Server_AttributeTick()
 	}
 	RefreshStandardTemperature(true);
 
-	if (DeathState == ERobotDeathState::Alive || DeathState == ERobotDeathState::Immortal)
+	if (DeathState == ERobotDeathState::Alive)
 	{
 		const TMap<FGameplayTag, float>* TotalAttributes = RobotAttributeContainer ? &RobotAttributeContainer->GetAllXAttribute() : nullptr;
 		const bool bHasHeatDissipation = TotalAttributes && TotalAttributes->Contains(RobotAttributeTags::XAttrKey_Base_HeatDissipation);
@@ -2510,7 +2508,7 @@ void URobotAbilitySystemComponent::Server_ApplyDamageTypes(const FGameplayTagCon
 bool URobotAbilitySystemComponent::Server_UseEnergyRecoveryItem(const FString& ItemId, const int64 Count)
 {
 	if (GetOwnerRole() != ROLE_Authority || ItemId.IsEmpty() || Count <= 0
-		|| (DeathState != ERobotDeathState::Alive && DeathState != ERobotDeathState::Immortal)
+		|| (DeathState != ERobotDeathState::Alive)
 		|| bEnergyRecoveryPending) return false;
 	const float PerItem = FindEnergyRecoveryPerItem(ItemId);
 	ARobotPlayerState* PlayerState = Cast<ARobotPlayerState>(GetOwner());
@@ -2554,8 +2552,7 @@ bool URobotAbilitySystemComponent::Server_UseEnergyRecoveryItem(const FString& I
 			CurrentEnergy, NewEnergy](const bool bSaved)
 	{
 		URobotAbilitySystemComponent* ASC = WeakThis.Get();
-		if (!bSaved || !ASC || (ASC->DeathState != ERobotDeathState::Alive
-			&& ASC->DeathState != ERobotDeathState::Immortal))
+		if (!bSaved || !ASC || (ASC->DeathState != ERobotDeathState::Alive))
 		{
 			if (ASC) ASC->bEnergyRecoveryPending = false;
 			if (WeakInventorySubsystem.IsValid())
@@ -2621,10 +2618,7 @@ bool URobotAbilitySystemComponent::Server_UseEnergyRecoveryItem(const FString& I
 
 bool URobotAbilitySystemComponent::CheckDie_Implementation()
 {
-	if (DeathState == ERobotDeathState::Immortal)
-	{
-		return false;
-	}
+
 	if (!bVitalAttributesInitialized)
 	{
 		return false;
@@ -2716,7 +2710,7 @@ bool URobotAbilitySystemComponent::Server_RestoreNearDeathCountdown(const float 
 void URobotAbilitySystemComponent::EnterNearDeath()
 {
 	if (GetOwnerRole() != ROLE_Authority || DeathState == ERobotDeathState::Death
-		|| DeathState == ERobotDeathState::DBNO || DeathState == ERobotDeathState::Immortal)
+		|| DeathState == ERobotDeathState::DBNO)
 	{
 		return;
 	}
@@ -2760,8 +2754,7 @@ void URobotAbilitySystemComponent::HandleNearDeathExpired()
 
 void URobotAbilitySystemComponent::FinalizeDeath(const TFunction<void(bool, bool)>& Completion)
 {
-	if (GetOwnerRole() != ROLE_Authority || DeathState == ERobotDeathState::Death
-		|| DeathState == ERobotDeathState::Immortal)
+	if (GetOwnerRole() != ROLE_Authority || DeathState == ERobotDeathState::Death)
 	{
 		if (Completion) Completion(DeathState == ERobotDeathState::Death, false);
 		return;
@@ -2817,7 +2810,7 @@ void URobotAbilitySystemComponent::FinalizeDeath(const TFunction<void(bool, bool
 void URobotAbilitySystemComponent::StartDie_Implementation()
 {
 	if (GetOwnerRole() != ROLE_Authority || DeathState == ERobotDeathState::Death
-		|| DeathState == ERobotDeathState::DBNO || DeathState == ERobotDeathState::Immortal)
+		|| DeathState == ERobotDeathState::DBNO)
 	{
 		return;
 	}

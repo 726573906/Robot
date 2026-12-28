@@ -1605,7 +1605,7 @@ bool ARobotPlayerController::IsTreasureChestRewardReadOwnerDead(
 		return false;
 	}
 	const ERobotDeathState DeathState = AbilitySystem->DeathState;
-	return DeathState != ERobotDeathState::Alive && DeathState != ERobotDeathState::Immortal;
+	return DeathState != ERobotDeathState::Alive;
 }
 
 void ARobotPlayerController::BroadcastTreasureChestRewardReadState(

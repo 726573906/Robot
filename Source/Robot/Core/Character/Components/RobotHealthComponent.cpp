@@ -47,12 +47,12 @@ void URobotHealthComponent::HandleDeathStateChanged(const ERobotDeathState NewDe
 	}
 	ObservedDeathState = NewDeathState;
 	AActor* Owner = GetOwner();
-	if (NewDeathState == ERobotDeathState::Alive || NewDeathState == ERobotDeathState::Immortal)
+	if (NewDeathState == ERobotDeathState::Alive)
 	{
 		ClearGameplayTags();
 		return;
 	}
-	if (OldDeathState == ERobotDeathState::Alive || OldDeathState == ERobotDeathState::Immortal)
+	if (OldDeathState == ERobotDeathState::Alive)
 	{
 		if (AbilitySystemComponent)
 		{
@@ -75,8 +75,7 @@ void URobotHealthComponent::DamageSelfDestruct(bool bFellOutOfWorld)
 	AActor* Owner = GetOwner();
 	if (!Owner || !Owner->HasAuthority() || !AbilitySystemComponent
 		|| AbilitySystemComponent->DeathState == ERobotDeathState::Death
-		|| AbilitySystemComponent->DeathState == ERobotDeathState::DBNO
-		|| AbilitySystemComponent->DeathState == ERobotDeathState::Immortal)
+		|| AbilitySystemComponent->DeathState == ERobotDeathState::DBNO)
 	{
 		return;
 	}

@@ -292,7 +292,7 @@ public:
 	bool Server_RequestTeammateRevive(APlayerState* Reviver);
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Robot|Death")
 	bool Server_RelifeWithAttributes(const TMap<FGameplayTag, float>& ReviveAttributes);
-	/** 只有 Alive/Immortal 状态可以发起技能、物品、交互和装备等普通游戏操作。 */
+	/** 只有 Alive 状态可以发起技能、物品、交互和装备等普通游戏操作。 */
 	UFUNCTION(BlueprintPure, Category="Robot|Death")
 	bool CanPerformGameplayActions() const;
 	static bool IsGameplayActionStateAllowed(ERobotDeathState State);

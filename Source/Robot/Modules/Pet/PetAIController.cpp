@@ -27,7 +27,7 @@ void APetAIController::UpdateFollow()
 	APawn* PlayerPawn = PetPlayerState ? PetPlayerState->GetPawn() : nullptr;
 	const URobotAbilitySystemComponent* ASC = PetPlayerState ? PetPlayerState->GetRobotAbilitySystemComponent() : nullptr;
 	if (!Pet || !PlayerPawn || !ASC
-		|| (ASC->DeathState != ERobotDeathState::Alive && ASC->DeathState != ERobotDeathState::Immortal))
+		|| ASC->DeathState != ERobotDeathState::Alive)
 	{
 		if (Pet) Pet->Destroy();
 		return;
