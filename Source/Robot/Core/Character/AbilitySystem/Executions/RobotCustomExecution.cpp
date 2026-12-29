@@ -3,6 +3,7 @@
 
 #include "RobotCustomExecution.h"
 #include "Robot/RobotGameplayTags.h"
+#include "Robot/Core/Character/Attribute/AttributeContainerFunctionLibrary.h"
 #include "Robot/Core/Character/AbilitySystem/RobotAbilitySystemComponent.h"
 #include "Robot/Core/Character/Attribute/Tags/RobotDamageTags.h"
 #include "Robot/Modules/Monster/MonsterCharacter.h"
@@ -76,7 +77,7 @@ void URobotCustomExecution::TryExecuteHitReact(const FGameplayEffectCustomExecut
 	if (UAbilitySystemComponent* TargetASC = ExecutionParams.GetTargetAbilitySystemComponent())
 	{
 		if (TargetASC->GetAvatarActor() && TargetASC->GetAvatarActor()->IsA<AMonsterCharacter>()) return;
-		IAttributeContainerInterface::Execute_StartHitEffect(TargetASC);
+		UAttributeContainerFunctionLibrary::StartHitEffect(TargetASC);
 	}
 }
 
@@ -85,9 +86,10 @@ void URobotCustomExecution::TryExecuteDie(const FGameplayEffectCustomExecutionPa
 	if (UAbilitySystemComponent* TargetASC = ExecutionParams.GetTargetAbilitySystemComponent())
 	{
 		if (TargetASC->GetAvatarActor() && TargetASC->GetAvatarActor()->IsA<AMonsterCharacter>()) return;
-		if (IAttributeContainerInterface::Execute_CheckDie(TargetASC))
+		bool bCheckSucceeded = false;
+		if (UAttributeContainerFunctionLibrary::CheckDie(TargetASC, bCheckSucceeded) && bCheckSucceeded)
 		{
-			IAttributeContainerInterface::Execute_StartDie(TargetASC);
+			UAttributeContainerFunctionLibrary::StartDie(TargetASC);
 		}
 	}
 }

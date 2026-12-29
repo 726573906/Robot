@@ -3,7 +3,7 @@
 
 #include "RobotGameplayAbility.h"
 
-#include "AbilitySkillInterface.h"
+#include "AbilitySkillFunctionLibrary.h"
 #include "AbilitySystemComponent.h"
 #include "Actor/ProjectileBase.h"
 #include "Robot/Modules/MechanicalCore/Actor/MechanicalCoreProjectile.h"
@@ -151,7 +151,8 @@ bool URobotGameplayAbility::CheckCooldown(const FGameplayAbilitySpecHandle Handl
 	if (UAbilitySystemComponent* AbilitySystem = ActorInfo->AbilitySystemComponent.Get())
 	{
 		// 检查冷却标签是否还在冷却中
-		return !IAbilitySkillInterface::Execute_IsOnCooldown(AbilitySystem, GetTag());
+		bool bSucceeded = false;
+		return !UAbilitySkillFunctionLibrary::IsOnCooldown(AbilitySystem, GetTag(), bSucceeded) && bSucceeded;
 	}
 	return true;
 }
@@ -178,7 +179,7 @@ void URobotGameplayAbility::ApplyCooldown(const FGameplayAbilitySpecHandle Handl
 		const double EndTime = CurrentTime + SkillData.SkillCD;
 
 		// 存储到自定义 ASC 的 Map 中（会自动复制到客户端）
-		IAbilitySkillInterface::Execute_Server_SetCooldownEndTime(AbilitySystem, GetTag(), EndTime);
+		UAbilitySkillFunctionLibrary::ServerSetCooldownEndTime(AbilitySystem, GetTag(), EndTime);
 	}
 }
 
@@ -194,8 +195,10 @@ bool URobotGameplayAbility::CheckCost(const FGameplayAbilitySpecHandle Handle, c
 			const float Cost = (SkillData.SkillCost
 				+ RobotASC->GetMechanicalCoreSkillEnergyCost(GetClass()))
 				* RobotASC->GetTemperatureOutputCoefficient();
-			return FMath::IsFinite(Cost) && Cost >= 0.0f
-				&& RobotASC->GetTotalEnergyCapacity_Implementation() > Cost;
+			bool bEnergyReadSucceeded = false;
+			const float TotalEnergyCapacity = UAbilitySkillFunctionLibrary::GetTotalEnergyCapacity(AbilitySystem, bEnergyReadSucceeded);
+			return FMath::IsFinite(Cost) && Cost >= 0.0f && bEnergyReadSucceeded
+				&& TotalEnergyCapacity > Cost;
 		}
 		return false;
 	}
@@ -211,7 +214,12 @@ void URobotGameplayAbility::ApplyCost(const FGameplayAbilitySpecHandle Handle, c
 		{
 			return;
 		}
-		float TotalEnergyCapacity = IAbilitySkillInterface::Execute_GetTotalEnergyCapacity(AbilitySystem);
+		bool bReadSucceeded = false;
+		float TotalEnergyCapacity = UAbilitySkillFunctionLibrary::GetTotalEnergyCapacity(AbilitySystem, bReadSucceeded);
+		if (!bReadSucceeded)
+		{
+			return;
+		}
 		float Cost = SkillData.SkillCost;
 		if (URobotAbilitySystemComponent* RobotASC = Cast<URobotAbilitySystemComponent>(AbilitySystem))
 		{
@@ -224,6 +232,6 @@ void URobotGameplayAbility::ApplyCost(const FGameplayAbilitySpecHandle Handle, c
 		{
 			TotalEnergyCapacity = 0;
 		}
-		IAbilitySkillInterface::Execute_Server_SetTotalEnergyCapacity(AbilitySystem, TotalEnergyCapacity);
+		UAbilitySkillFunctionLibrary::ServerSetTotalEnergyCapacity(AbilitySystem, TotalEnergyCapacity);
 	}
 }

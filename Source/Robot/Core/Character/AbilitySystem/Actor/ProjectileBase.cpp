@@ -7,7 +7,7 @@
 #include "AbilitySystemInterface.h"
 #include "Kismet/GameplayStatics.h"
 #include "Robot/RobotGameplayTags.h"
-#include "Robot/Core/Character/Attribute/AttributeContainerInterface.h"
+#include "Robot/Core/Character/Attribute/AttributeContainerFunctionLibrary.h"
 #include "Robot/Modules/Buildings/BaseBuilding.h"
 #include "Robot/Core/Character/AbilitySystem/RobotAbilitySystemComponent.h"
 #include "Robot/Modules/Monster/MonsterCharacter.h"
@@ -158,7 +158,7 @@ void AProjectileBase::HandleOverlap(UPrimitiveComponent* OverlappedComponent, AA
 		{
 			TargetRobotASC->Server_ApplyDamage(Type, DamageSnapshot, GetInstigator());
 		}
-		IAttributeContainerInterface::Execute_StartHitEffect(TargetASC);
+		UAttributeContainerFunctionLibrary::StartHitEffect(TargetASC);
 		Destroy();
 		return;
 	}

@@ -6,12 +6,13 @@
 #include "Data/BuildingRepairData.h"
 #include "Data/ControlConsoleData.h"
 #include "Data/BuildingState.h"
+#include "BuildingInteractionInterface.h"
 #include "GameFramework/Actor.h"
 #include "BaseBuilding.generated.h"
 
 
 UCLASS()
-class ROBOT_API ABaseBuilding : public AActor
+class ROBOT_API ABaseBuilding : public AActor, public IBuildingInteractionInterface
 {
 	GENERATED_BODY()
 
@@ -76,6 +77,17 @@ public:
 	/** 蓝图可重写的建筑耐久表现刷新接口。 */
 	UFUNCTION(BlueprintNativeEvent, Category="Building|Presentation")
 	void BP_OnBuildingHealthStateChanged(EBuildingHealthState NewState);
+	virtual FString Building_GetUniqueId_Implementation() const override { return UniqueId; }
+	virtual FString Building_GetParentUniqueId_Implementation() const override { return ParentUniqueId; }
+	virtual EBuildingState Building_GetState_Implementation() const override { return BuildingState; }
+	virtual float Building_GetMaxHealth_Implementation() const override { return MaxHealth; }
+	virtual float Building_GetCurrentHealth_Implementation() const override { return CurrentHealth; }
+	virtual EBuildingHealthState Building_GetHealthState_Implementation() const override { return BuildingHealthState; }
+	virtual bool Building_CanRepair_Implementation() const override { return CanRepairBuilding(); }
+	virtual bool Building_IsRepairing_Implementation() const override { return IsBuildingRepairing(); }
+	virtual bool Building_CanInteract_Implementation() const override { return CanInteractWithBuilding(); }
+	virtual FBuildingRepairData Building_GetRepairData_Implementation() const override { return BuildingRepairData; }
+	virtual FControlConsoleBuildingData Building_GetControlConsoleData_Implementation() const override { return ControlConsoleData; }
 
 	virtual void SetData(const FBuildingConfig& InBuildingConfig, const FString& InUniqueId = FString(),
 		const FString& InParentUniqueId = FString(), EBuildingState InState = EBuildingState::Building,
